@@ -3,18 +3,22 @@
 // offline_queue.js) when there's no connection, then syncs it automatically
 // once there is one. Only the manual map picker needs a connection (tiles).
 //
-// Same thresholds discussed for auto-grouping: time gap is the primary
-// signal (GPS is often missing on Browse'd photos), distance only used
-// when both photos being compared actually have it.
-const BULK_TIME_GAP_S = 90;
-const BULK_DIST_M = 8;
-const BULK_TIME_GAP_UNCERTAIN_S = 70;
-const BULK_DIST_UNCERTAIN_M = 6;
+// Grouping. In a farm walk test (78 trees, mostly one photo each) the photos of
+// DIFFERENT neighbouring trees were only 4-40 s apart (median about 12 s) and
+// 0-12 m apart, so no time or distance limit can tell one tree's photos from
+// the next tree's. Time and distance therefore only start a new "run" at a real
+// break (a pause or a jump, GPS is often missing on Browse'd photos so
+// distance is only used when both photos have it). Inside a run, photos are
+// paired in the order they were taken, because every tree has one root photo
+// and one trunk photo.
+const BULK_TIME_GAP_S = 90;      // a pause this long starts a new run
+const BULK_RUN_BREAK_M = 30;     // a jump this far (both photos with GPS) starts a new run
+const BULK_PAIR_MAX_GAP_S = 45;  // root and trunk of one tree are never this far apart: flag it
+const BULK_SINGLE_COST_S = 60;   // pairing penalty for leaving a photo on its own
 
 // GPS is rarely better than a few metres and under canopy is often much
-// worse, so a fixed 8 m "different tree" distance splits one tree into two
-// whenever its photos' fixes wander. The distance limit is therefore widened
-// to what the two photos' own accuracy could explain. BULK_ASSUMED_ACCURACY_M
+// worse, so the jump distance is widened to what the two photos' own accuracy
+// could explain when that is more than BULK_RUN_BREAK_M. BULK_ASSUMED_ACCURACY_M
 // stands in for photos that don't say how accurate their fix was.
 const BULK_ASSUMED_ACCURACY_M = 10;
 // In a group of 3+ photos, a fix this far from the group's median position
@@ -69,38 +73,64 @@ async function extractItemMetadata(file) {
   };
 }
 
-// How far apart two photos' positions may be and still count as one tree:
-// the fixed base distance, or what both photos' accuracy figures could
-// explain together if that's larger.
+// How far apart two photos' positions may be before it counts as a jump to
+// somewhere else: the fixed break distance, or what both photos' accuracy
+// figures could explain together if that's larger.
 function distanceLimitM(a, b) {
   const accA = a.accuracy != null ? a.accuracy : BULK_ASSUMED_ACCURACY_M;
   const accB = b.accuracy != null ? b.accuracy : BULK_ASSUMED_ACCURACY_M;
-  return Math.max(BULK_DIST_M, Math.hypot(accA, accB));
+  return Math.max(BULK_RUN_BREAK_M, Math.hypot(accA, accB));
 }
 
-// Sequential clustering: sorted by time, walk once, compare each photo
-// only to the last one already in the current group (not a running
-// average) so slowly panning around one tree doesn't drift a false split.
-function clusterItems(items) {
-  const sorted = [...items].sort((a, b) => a.capturedAt - b.capturedAt);
-  const groups = [];
-  for (const item of sorted) {
-    const g = groups[groups.length - 1];
-    if (!g) { groups.push({ items: [item], uncertain: false }); continue; }
-    const last = g.items[g.items.length - 1];
-    const gapS = (item.capturedAt - last.capturedAt) / 1000;
-    const dist = item.lat != null && last.lat != null ? haversineMeters(item.lat, item.lng, last.lat, last.lng) : null;
-    const limit = distanceLimitM(item, last);
-    const breaks = gapS > BULK_TIME_GAP_S || (dist !== null && dist > limit);
-    if (breaks) {
-      const uncertain = gapS <= BULK_TIME_GAP_S * 1.34 && (dist === null || dist <= limit * 1.34)
-        && (gapS > BULK_TIME_GAP_UNCERTAIN_S || (dist !== null && dist > limit * (BULK_DIST_UNCERTAIN_M / BULK_DIST_M)));
-      groups.push({ items: [item], uncertain });
-    } else {
-      g.items.push(item);
+// Splits one run of photos (in time order) into trees of two: a root photo,
+// then a trunk photo. The pairs are chosen so the time between the two photos
+// of each pair adds up as small as possible; a photo left over (an odd count,
+// a retake, a missed shot) lands wherever it costs least instead of shifting
+// every pair after it. Leaving a photo on its own costs BULK_SINGLE_COST_S.
+// A lone photo, or a pair taken far apart, is flagged for a second look.
+function pairRun(run) {
+  const n = run.length;
+  const gapBefore = i => (run[i].capturedAt - run[i - 1].capturedAt) / 1000;
+  const cost = new Array(n + 1).fill(0);  // cost[i]: cheapest grouping of the first i photos
+  const size = new Array(n + 1).fill(1);  // size[i]: photos in the last group of that grouping
+  for (let i = 1; i <= n; i++) {
+    cost[i] = cost[i - 1] + BULK_SINGLE_COST_S;
+    size[i] = 1;
+    if (i >= 2) {
+      const asPair = cost[i - 2] + gapBefore(i - 1);
+      if (asPair <= cost[i]) { cost[i] = asPair; size[i] = 2; }
     }
   }
-  return groups;
+  const groups = [];
+  for (let i = n; i > 0; i -= size[i]) {
+    const photos = run.slice(i - size[i], i);
+    const wide = photos.length === 2 && gapBefore(i - 1) > BULK_PAIR_MAX_GAP_S;
+    groups.push({ items: photos, uncertain: photos.length !== 2 || wide });
+  }
+  return groups.reverse();
+}
+
+// Sorted by time, walk once, comparing each photo only to the one before it.
+// A long pause or a big jump starts a new run; each run is paired into trees.
+function clusterItems(items) {
+  const sorted = [...items].sort((a, b) => a.capturedAt - b.capturedAt);
+  const runs = [];
+  for (const item of sorted) {
+    const run = runs[runs.length - 1];
+    if (!run) { runs.push([item]); continue; }
+    const last = run[run.length - 1];
+    const gapS = (item.capturedAt - last.capturedAt) / 1000;
+    const dist = item.lat != null && last.lat != null ? haversineMeters(item.lat, item.lng, last.lat, last.lng) : null;
+    if (gapS > BULK_TIME_GAP_S || (dist !== null && dist > distanceLimitM(item, last))) runs.push([item]);
+    else run.push(item);
+  }
+  return runs.flatMap(pairRun);
+}
+
+// A pair is root first, then trunk (the order the photos were taken). Any
+// other number of photos is picked by hand.
+function defaultRoles(photoCount) {
+  return photoCount === 2 ? { rootIdx: 0, trunkIdx: 1 } : { rootIdx: null, trunkIdx: null };
 }
 
 function median(values) {
@@ -151,15 +181,16 @@ async function handleBulkFiles(fileList) {
     id: ++bulkGroupSeq,
     items: g.items,
     uncertain: g.uncertain,
-    rootIdx: null,
-    trunkIdx: null,
+    ...defaultRoles(g.items.length),
     location: groupLocation(g.items),
     status: "draft", // draft | processing | done | queued (saved on device, will sync) | error
     errorMsg: "",
     savedTreeId: "",
   }));
 
-  statusEl.textContent = `Grouped into ${bulkGroups.length} possible tree${bulkGroups.length === 1 ? "" : "s"} — review before saving.`;
+  const flagged = bulkGroups.filter(g => g.uncertain).length;
+  statusEl.textContent = `Grouped into ${bulkGroups.length} possible tree${bulkGroups.length === 1 ? "" : "s"}`
+    + (flagged ? ` (${flagged} to double-check)` : "") + " — review before saving.";
   // Android's gallery picker often strips GPS out of the photos it hands
   // over, so a whole batch can arrive with none. Say so once, up front,
   // instead of leaving the farmer to wonder why every tree asks for a location.
@@ -216,7 +247,7 @@ function renderBulkGroups() {
 
     const errorLine = g.status === "error" ? `<div class="text-danger mt-1 text-sm-rg">${escapeHtml(g.errorMsg)}</div>` : "";
     const uncertainLine = g.uncertain
-      ? `<div class="mb-2 text-sm-rg"><i class="bi bi-exclamation-triangle-fill"></i> Borderline split from the previous tree — double-check this grouping.</div>`
+      ? `<div class="mb-2 text-sm-rg"><i class="bi bi-exclamation-triangle-fill"></i> Check this grouping — a tree normally has one root photo and one trunk photo, taken close together.</div>`
       : "";
     const readyLine = !ready && g.status === "draft"
       ? `<div class="text-muted mb-2 text-sm-rg">Needs a Root photo, a Trunk photo, and a location before it can be saved.</div>` : "";
@@ -275,8 +306,17 @@ function handleBulkContainerClick(e) {
 
   if (btn.dataset.action === "set-role") {
     const i = Number(btn.dataset.item);
-    if (btn.dataset.role === "root") g.rootIdx = g.rootIdx === i ? null : i;
-    else g.trunkIdx = g.trunkIdx === i ? null : i;
+    // Tapping a photo's role again clears it. Giving a photo the role the
+    // other photo holds swaps the two, so fixing a root/trunk mix-up is one tap.
+    if (btn.dataset.role === "root") {
+      const was = g.rootIdx;
+      g.rootIdx = was === i ? null : i;
+      if (g.rootIdx === i && g.trunkIdx === i) g.trunkIdx = was;
+    } else {
+      const was = g.trunkIdx;
+      g.trunkIdx = was === i ? null : i;
+      if (g.trunkIdx === i && g.rootIdx === i) g.rootIdx = was;
+    }
     renderBulkGroups();
   } else if (btn.dataset.action === "split-out") {
     const i = Number(btn.dataset.item);
@@ -285,11 +325,18 @@ function handleBulkContainerClick(e) {
     if (g.trunkIdx === i) g.trunkIdx = null;
     if (g.rootIdx > i) g.rootIdx -= 1;
     if (g.trunkIdx > i) g.trunkIdx -= 1;
-    bulkGroups.push({
+    // Right after the group it came from, so "Merge with previous" can put it
+    // back next to its neighbour (the end of a long list is far away).
+    bulkGroups.splice(bulkGroups.indexOf(g) + 1, 0, {
       id: ++bulkGroupSeq, items: [moved], uncertain: false,
       rootIdx: null, trunkIdx: null, location: groupLocation([moved]),
       status: "draft", errorMsg: "", savedTreeId: "",
     });
+    if (g.items.length === 2) {
+      // Back to a normal pair: usual root then trunk unless both are already set.
+      g.uncertain = false;
+      if (g.rootIdx === null || g.trunkIdx === null || g.rootIdx === g.trunkIdx) Object.assign(g, defaultRoles(2));
+    }
     if (!g.items.length) bulkGroups = bulkGroups.filter(x => x !== g);
     renderBulkGroups();
   } else if (btn.dataset.action === "merge-up") {
@@ -297,9 +344,10 @@ function handleBulkContainerClick(e) {
     const prev = bulkGroups[idx - 1];
     if (!prev || BULK_LOCKED_STATUSES.has(prev.status)) return;
     prev.items = prev.items.concat(g.items);
-    // Force the roles to be re-picked -- old indices don't line up anymore.
-    prev.rootIdx = null;
-    prev.trunkIdx = null;
+    // Old role indices don't line up anymore: two photos get the usual root
+    // then trunk, anything else is re-picked by hand.
+    Object.assign(prev, defaultRoles(prev.items.length));
+    if (prev.items.length === 2) prev.uncertain = false;
     prev.location = prev.location || groupLocation(prev.items);
     bulkGroups.splice(idx, 1);
     renderBulkGroups();
