@@ -2,8 +2,9 @@ import math
 import statistics
 
 from django.conf import settings
+from django.core.validators import MinValueValidator
 from django.db import models
-from django.db.models import Avg
+from django.db.models import Avg, Q
 from django.contrib.auth.models import User
 from django.core.cache import cache
 from django.db.models.signals import post_save, post_delete
@@ -144,6 +145,15 @@ class Farm(models.Model):
     # Same story -- only used for the pre-first-scan fallback square in
     # get_boundary_polygon() below, never shown to or set by the user.
     boundary_radius_m = models.PositiveIntegerField(default=300)
+    # The farmer's own estimate of the farm's size, in hectares. Optional and
+    # only an estimate: it is shown on the farm pages and, when it is set, used
+    # to judge whether a new photo's GPS position is close enough to this farm
+    # (see views._farm_distance_limit_km).
+    size_ha = models.DecimalField(
+        max_digits=8, decimal_places=2, null=True, blank=True,
+        validators=[MinValueValidator(0.01)],
+        help_text="Estimated farm size in hectares.",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     def full_address(self):
@@ -281,6 +291,41 @@ class Farm(models.Model):
         return _expand_polygon(hull, center_lat, center_lng, factor=1.06)
 
 
+class FarmMember(models.Model):
+    """Another farmer registered under a farm.
+
+    Farm.owner is the account that created the farm. Every farmer added here
+    can use the farm the same way (scan trees, bulk-upload, log interventions,
+    see the map and reports), but only the owner can change the farm's details
+    or its list of farmers.
+    """
+    farm = models.ForeignKey(Farm, on_delete=models.CASCADE, related_name="members")
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="farm_memberships")
+    added_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ("farm", "user")
+        ordering = ["added_at"]
+
+    def __str__(self):
+        return f"{self.user.username} on {self.farm.farm_id}"
+
+
+def farm_pks_for_user(user):
+    """Primary keys of every farm this account can work with: the ones it owns
+    plus the ones it was added to as a farmer. A subquery, for `farm__in=` and
+    `tree__farm__in=` filters."""
+    return Farm.objects.filter(Q(owner=user) | Q(members__user=user)).values("pk")
+
+
+def farms_for_user(user):
+    """Those farms as a queryset. Use this (never owner=user alone) wherever a
+    farm or its trees are looked up for a signed-in user. Filtering by primary
+    key, rather than joining the members table, keeps each farm to one row, so
+    annotations such as Count("trees") stay correct."""
+    return Farm.objects.filter(pk__in=farm_pks_for_user(user))
+
+
 class DiseaseClass(models.Model):
     """
     Dynamic disease catalog. What used to be hardcoded dicts (colors, danger
@@ -370,6 +415,21 @@ def get_disease_choices():
 @receiver([post_save, post_delete], sender=DiseaseClass)
 def _clear_disease_cache(sender, **kwargs):
     cache.delete(_DISEASE_CACHE_KEY)
+
+
+def disease_names_for(disease, root_condition=""):
+    # The diseases a tree has, from its trunk result and its roots result:
+    # healthy classes and anything that is not in the disease catalog (e.g. the
+    # older "Exposed Roots Detected" flag) are left out, and a name is listed
+    # once. Trunk first. Used by RubberTree.disease_names and by views that
+    # group trees by these two columns without loading every tree.
+    lookup = get_disease_lookup()
+    names = []
+    for name in (disease, root_condition):
+        disease_class = lookup.get(name)
+        if disease_class and not disease_class.is_healthy and name not in names:
+            names.append(name)
+    return names
 
 
 class RubberTree(models.Model):
@@ -473,6 +533,18 @@ class RubberTree(models.Model):
         return bool(disease_class and disease_class.is_healthy)
 
     @property
+    def disease_names(self):
+        # Every disease found on this tree, trunk first: the trunk result
+        # (`disease`) and the roots result (`root_condition`, which holds the
+        # exposed-roots model's class). See disease_names_for().
+        return disease_names_for(self.disease, self.root_condition)
+
+    @property
+    def is_multi_disease(self):
+        # True when the trunk and the roots each have a (different) disease.
+        return len(self.disease_names) > 1
+
+    @property
     def severity(self):
         # Returns the disease's danger rank, used for heatmap intensity only
         # (NOT the same as severity_label, which is confidence-driven).
@@ -545,6 +617,11 @@ class RubberTree(models.Model):
             "severity_score": self.severity_score,
             "color": self.color,
             "is_healthy": self.is_healthy,
+            # Every disease on the tree (trunk and roots) and the colour of each,
+            # so the map can mark a tree that has more than one.
+            "diseases": self.disease_names,
+            "disease_colors": [get_disease_lookup()[n].color_hex for n in self.disease_names],
+            "is_multi": self.is_multi_disease,
             # Only meaningful when the view annotates it with an Exists
             # subquery (see farm_map view) -- False here is just a safe
             # default for any other caller of to_marker_dict() that

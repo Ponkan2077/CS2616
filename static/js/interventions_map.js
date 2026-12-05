@@ -18,9 +18,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const defaultLng = trees.length ? trees[0].lng : 122.0790;
 
   const map = L.map("intervention-map").setView([defaultLat, defaultLng], 13);
-  L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-    attribution: "© OpenStreetMap", maxZoom: 19,
-  }).addTo(map);
+  RG.baseTileLayer({ maxZoom: 19 }).addTo(map);
 
   // Every pin on this map is a tree that has been treated, so they all use the
   // primary teal (the same "action taken" colour as the farm map's

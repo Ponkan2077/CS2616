@@ -4,6 +4,7 @@ import logging
 import math
 import re
 import datetime
+from decimal import Decimal, InvalidOperation
 from django.conf import settings
 from django.core import signing
 from django.shortcuts import render, get_object_or_404, redirect
@@ -11,6 +12,7 @@ from django.http import JsonResponse
 from django.contrib.auth.decorators import login_required
 from django.contrib.admin.views.decorators import staff_member_required
 from django.contrib.auth import login
+from django.contrib.auth.models import User
 from django.contrib.auth import views as auth_views
 from django.contrib.auth.forms import UserCreationForm
 from django.contrib import messages
@@ -22,9 +24,11 @@ from django.core.cache import cache
 from django.core.paginator import Paginator
 from django.db.models import Count, Q, Prefetch, Min, Max, Avg, Exists, OuterRef
 from .models import (
-    Farm, RubberTree, ScanHistory, Intervention, DiseaseClass, UserSettings,
+    Farm, FarmMember, RubberTree, ScanHistory, Intervention, DiseaseClass, UserSettings,
     NotificationDismissal, get_disease_lookup, get_healthy_names, get_min_gps_points,
+    farms_for_user, farm_pks_for_user, disease_names_for,
 )
+from . import tiles
 from .imaging import resize_for_storage, is_valid_image
 from . import ai_inference
 from . import storage_stats
@@ -205,6 +209,21 @@ def _distance_from_farm_km(farm, lat, lng):
     return _distance_km(lat, lng, stats["mean_lat"], stats["mean_lng"])
 
 
+def _farm_distance_limit_km(farm):
+    # How far from the rest of a farm's trees a new photo's GPS position may be
+    # and still count as "this farm". Without a size estimate that is the
+    # general FARM_MAX_DISTANCE_KM. With one, it follows the farm's size: a
+    # circle of the same area has radius sqrt(area / pi), and the limit is
+    # FARM_SIZE_DISTANCE_FACTOR times that radius (an estimate can be well off,
+    # and farms are rarely round), never tighter than FARM_MIN_DISTANCE_KM and
+    # never looser than the general limit.
+    limit = settings.FARM_MAX_DISTANCE_KM
+    if farm.size_ha:
+        radius_km = math.sqrt(float(farm.size_ha) * 0.01 / math.pi)   # 1 ha = 0.01 km2
+        limit = min(limit, max(settings.FARM_MIN_DISTANCE_KM, radius_km * settings.FARM_SIZE_DISTANCE_FACTOR))
+    return limit
+
+
 # --- signed analysis result -------------------------------------------------
 # /detection/analyze/ already ran the model on these two photos. Instead of
 # running it a second time at save, it hands back a signed token that holds
@@ -280,7 +299,7 @@ def _get_monthly_trend(request, farm=None):
     # live catalog shows up without code changes here.
     from collections import OrderedDict
 
-    qs = ScanHistory.objects.filter(tree__farm__owner=request.user)
+    qs = ScanHistory.objects.filter(tree__farm__in=farm_pks_for_user(request.user))
     if farm:
         qs = qs.filter(tree__farm=farm)
     qs = qs.select_related("tree").order_by("date")
@@ -311,7 +330,7 @@ def _get_severity_counts(request, farm=None):
     # Returns tree counts by severity tier, using database-level filtering
     # on the stored severity_score instead of iterating every tree row and
     # computing severity_label in Python.
-    qs = RubberTree.objects.filter(farm=farm) if farm else RubberTree.objects.filter(farm__owner=request.user)
+    qs = RubberTree.objects.filter(farm=farm) if farm else RubberTree.objects.filter(farm__in=farm_pks_for_user(request.user))
     # Every class flagged is_healthy counts as Healthy (trunk "Healthy" and
     # "Healthy Roots" alike), not just the literal name "Healthy".
     healthy = get_healthy_names()
@@ -336,7 +355,7 @@ def _get_intervention_effectiveness(request, farm=None):
     # tree's CURRENT status is Healthy — a proxy for how effective that
     # action has been at resolving disease. Also returns the most recent
     # interventions logged, for a "recent activity" list.
-    qs = Intervention.objects.select_related("tree", "tree__farm").filter(tree__farm__owner=request.user)
+    qs = Intervention.objects.select_related("tree", "tree__farm").filter(tree__farm__in=farm_pks_for_user(request.user))
     if farm:
         qs = qs.filter(tree__farm=farm)
 
@@ -373,7 +392,7 @@ def _get_intervention_effectiveness_by_disease(request, farm=None):
     #
     # Returns {disease_name: [{"action", "treated", "recovered",
     # "recovery_pct"}, ...]}, each list sorted by treated count desc.
-    qs = Intervention.objects.select_related("tree").filter(tree__farm__owner=request.user)
+    qs = Intervention.objects.select_related("tree").filter(tree__farm__in=farm_pks_for_user(request.user))
     if farm:
         qs = qs.filter(tree__farm=farm)
     interventions = list(qs)
@@ -448,7 +467,7 @@ def _get_confidence_summary(request, farm=None):
     # check them. Deliberately just these two numbers, not a full new
     # report section -- confidence is worth surfacing, but doesn't need
     # more room than that.
-    qs = RubberTree.objects.filter(farm=farm) if farm else RubberTree.objects.filter(farm__owner=request.user)
+    qs = RubberTree.objects.filter(farm=farm) if farm else RubberTree.objects.filter(farm__in=farm_pks_for_user(request.user))
     agg = qs.aggregate(avg=Avg("confidence"))
     avg_confidence = round(agg["avg"], 1) if agg["avg"] is not None else None
     low_threshold = 70
@@ -620,7 +639,7 @@ def _get_scan_activity(request, farm=None, days=14):
     # the server clock, so demo/seeded data (which stops at a fixed date)
     # still shows a meaningful recent window instead of an empty one.
     import datetime
-    qs = ScanHistory.objects.filter(tree__farm__owner=request.user)
+    qs = ScanHistory.objects.filter(tree__farm__in=farm_pks_for_user(request.user))
     if farm:
         qs = qs.filter(tree__farm=farm)
 
@@ -653,7 +672,7 @@ def _get_scan_activity(request, farm=None, days=14):
     # Trees whose record was first created inside this window — a proxy
     # for "newly added" trees, since new trees are only ever created via
     # a fresh Disease Detection save (see disease_detection view).
-    tree_qs = RubberTree.objects.filter(farm__owner=request.user)
+    tree_qs = RubberTree.objects.filter(farm__in=farm_pks_for_user(request.user))
     if farm:
         tree_qs = tree_qs.filter(farm=farm)
     new_trees = tree_qs.filter(date_scanned__gt=window_start, date_scanned__lte=reference_date).count()
@@ -671,12 +690,42 @@ def _get_scan_activity(request, farm=None, days=14):
 def _get_most_affected_farms(request, limit=8):
     # Returns farms ranked by diseased tree count, with a pre-computed bar
     # percentage relative to the worst-affected farm, for the "Most
-    # Affected Areas" chart. Avoids divide-by-zero when nothing is diseased.
+    # Affected Areas" chart and the dashboard's "most affected farm" card.
+    # Avoids divide-by-zero when nothing is diseased.
+    #
+    # For each farm: how many trees are diseased (every tree whose class is
+    # not is_healthy), how many different diseases are present, the most common
+    # one with its colour, and the share of the farm's trees that are diseased.
+    # Two grouped queries cover all the farms, however many there are.
+    farms = list(farms_for_user(request.user))
+    healthy = set(get_healthy_names())
+    lookup = get_disease_lookup()
+    per_farm = {}
+    for farm_pk, disease, n in (
+        RubberTree.objects.filter(farm__in=[f.pk for f in farms])
+        .values_list("farm_id", "disease").annotate(n=Count("id")).values_list("farm_id", "disease", "n")
+    ):
+        per_farm.setdefault(farm_pk, {})[disease] = n
+
     ranked = []
-    for f in Farm.objects.filter(owner=request.user):
-        total, counts, pcts, diseased = f.get_stats()
-        ranked.append({"label": f.name or f.farm_id, "farm_id": f.farm_id, "diseased": diseased, "total": total})
-    ranked.sort(key=lambda r: r["diseased"], reverse=True)
+    for f in farms:
+        counts = per_farm.get(f.pk, {})
+        total = sum(counts.values())
+        sick = {d: n for d, n in counts.items() if d not in healthy}
+        diseased = sum(sick.values())
+        top_name = max(sick, key=sick.get) if sick else ""
+        top_class = lookup.get(top_name)
+        ranked.append({
+            "label": f.name or f.farm_id, "farm_id": f.farm_id,
+            "diseased": diseased, "total": total,
+            "diseased_pct": round(diseased / total * 100, 1) if total else 0,
+            "disease_types": len(sick),
+            "top_disease": top_name,
+            "top_disease_count": sick.get(top_name, 0),
+            "top_disease_color": top_class.color_hex if top_class else "#6c757d",
+        })
+    # Most diseased trees first; a tie goes to the farm with the larger share.
+    ranked.sort(key=lambda r: (r["diseased"], r["diseased_pct"]), reverse=True)
     ranked = ranked[:limit]
     max_diseased = max((r["diseased"] for r in ranked), default=0)
     for r in ranked:
@@ -717,7 +766,7 @@ def _build_notifications(request):
     )
     diseased_trees = (
         RubberTree.objects.select_related("farm")
-        .filter(farm__owner=request.user, disease__in=enabled_diseases, date_scanned__gte=cutoff)
+        .filter(farm__in=farm_pks_for_user(request.user), disease__in=enabled_diseases, date_scanned__gte=cutoff)
         # "-pk" breaks same-day ties (a bulk upload saves many trees on one
         # date) so the 6 shown are the newest, not an arbitrary 6.
         .order_by("-date_scanned", "-pk")[:6 + len(dismissed)]
@@ -777,7 +826,7 @@ def dismiss_notification(request):
     except ValueError:
         return JsonResponse({"error": "tree_pk must be a number and date_scanned must be YYYY-MM-DD"}, status=400)
 
-    tree = RubberTree.objects.filter(pk=tree_pk, farm__owner=request.user).first()
+    tree = RubberTree.objects.filter(pk=tree_pk, farm__in=farm_pks_for_user(request.user)).first()
     if not tree:
         return JsonResponse({"error": "not found"}, status=404)
 
@@ -791,7 +840,7 @@ def _get_farm_or_none(request):
     # Returns the logged-in user's currently selected Farm, or None.
     farm_id = request.session.get("selected_farm_id")
     if farm_id:
-        return Farm.objects.filter(pk=farm_id, owner=request.user).first()
+        return farms_for_user(request.user).filter(pk=farm_id).first()
     return None
 
 
@@ -820,7 +869,7 @@ def _severity_bounds(severity_param):
 
 def _get_trees(request, farm=None):
     # Returns the logged-in user's trees, optionally filtered to one farm.
-    qs = RubberTree.objects.select_related("farm").filter(farm__owner=request.user)
+    qs = RubberTree.objects.select_related("farm").filter(farm__in=farm_pks_for_user(request.user))
     if farm:
         qs = qs.filter(farm=farm)
     return qs
@@ -831,7 +880,7 @@ def _get_stats(request, farm=None):
     # user's farms, using a single GROUP BY-style query instead of looping
     # over every tree row in Python (matters once farms have thousands of
     # trees each).
-    qs = RubberTree.objects.filter(farm=farm) if farm else RubberTree.objects.filter(farm__owner=request.user)
+    qs = RubberTree.objects.filter(farm=farm) if farm else RubberTree.objects.filter(farm__in=farm_pks_for_user(request.user))
     total = qs.count()
     raw_counts = dict(qs.values_list("disease").annotate(n=Count("id")).values_list("disease", "n"))
     # "Healthy" is the sum over every is_healthy class (trunk "Healthy",
@@ -852,7 +901,7 @@ def _get_full_disease_stats(request, farm=None):
     # Every disease in the live catalog (including Healthy) with
     # count/pct/color, used to drive per-disease charts that need to
     # scale to however many disease classes currently exist.
-    qs = RubberTree.objects.filter(farm=farm) if farm else RubberTree.objects.filter(farm__owner=request.user)
+    qs = RubberTree.objects.filter(farm=farm) if farm else RubberTree.objects.filter(farm__in=farm_pks_for_user(request.user))
     total = qs.count()
     raw_counts = dict(qs.values_list("disease").annotate(n=Count("id")).values_list("disease", "n"))
     stats = []
@@ -874,7 +923,7 @@ def _get_disease_breakdown(request, farm=None):
 
 def _base_context(request, farm=None):
     # Builds the context shared across all views, scoped to the logged-in user.
-    all_farms = Farm.objects.filter(owner=request.user).order_by("farm_id")
+    all_farms = farms_for_user(request.user).order_by("farm_id")
     return {
         "notifications": _build_notifications(request),
         "all_farms": all_farms,
@@ -905,7 +954,7 @@ def select_farm(request):
     if farm_pk:
         # A non-numeric value used to raise ValueError (HTTP 500); it is now
         # ignored and the current selection is left unchanged.
-        if farm_pk.isdigit() and Farm.objects.filter(pk=int(farm_pk), owner=request.user).exists():
+        if farm_pk.isdigit() and farms_for_user(request.user).filter(pk=int(farm_pk)).exists():
             request.session["selected_farm_id"] = int(farm_pk)
     else:
         request.session.pop("selected_farm_id", None)
@@ -981,7 +1030,7 @@ def farm_list(request):
     # tree_count/avg_lat/avg_lng are annotated here (one GROUP BY query for
     # the whole page) rather than calling farm.trees.count() / get_center()
     # per row in the template, which would re-query per farm card.
-    farms_qs = Farm.objects.filter(owner=request.user).annotate(
+    farms_qs = farms_for_user(request.user).annotate(
         tree_count=Count("trees"),
         avg_lat=Avg("trees__lat"),
         avg_lng=Avg("trees__lng"),
@@ -1016,8 +1065,10 @@ def farm_list(request):
 def _suggest_farm_id(user):
     # Next free "FARM-NNN" for this user, pre-filled in the Add Farm form so
     # nobody has to invent an ID. Also the fallback when the ID is left blank.
-    # IDs only need to be unique per owner (Farm.Meta.unique_together).
-    taken = set(Farm.objects.filter(owner=user).values_list("farm_id", flat=True))
+    # IDs only need to be unique per owner (Farm.Meta.unique_together), but
+    # farms the account was added to as a farmer share its URLs and map picker,
+    # so those IDs count as taken too.
+    taken = set(farms_for_user(user).values_list("farm_id", flat=True))
     n = len(taken) + 1
     while f"FARM-{n:03d}" in taken:
         n += 1
@@ -1054,8 +1105,14 @@ def farm_create(request):
             )
             return redirect("farm_list")
 
-        if Farm.objects.filter(owner=request.user, farm_id=farm_id).exists():
+        if farms_for_user(request.user).filter(farm_id=farm_id).exists():
             messages.error(request, f"You already have a farm with ID '{farm_id}'.")
+            return redirect("farm_list")
+
+        # Optional: the farmer's own estimate of the farm's size in hectares.
+        size_ha, size_error = _parse_size_ha(request.POST.get("size_ha"))
+        if size_error:
+            messages.error(request, size_error)
             return redirect("farm_list")
 
         # No center/boundary here on purpose -- Farm.center_lat/center_lng
@@ -1068,6 +1125,7 @@ def farm_create(request):
             farm_id=farm_id,
             name=name,
             owner_name=owner_name,
+            size_ha=size_ha,
         )
         messages.success(
             request,
@@ -1079,10 +1137,113 @@ def farm_create(request):
     return redirect("farm_list")
 
 
+# Largest estimated farm size accepted (hectares). A typo such as an extra
+# zero should be caught, not stored.
+FARM_SIZE_MAX_HA = 100000
+
+
+def _parse_size_ha(raw):
+    # The farm size typed in a form: returns (Decimal or None, error text).
+    # Blank is fine (the size is optional) and gives (None, "").
+    raw = (raw or "").strip().replace(",", "")
+    if not raw:
+        return None, ""
+    try:
+        value = Decimal(raw)
+    except InvalidOperation:
+        return None, "Farm size must be a number of hectares, like 2.5."
+    if not value.is_finite():
+        return None, "Farm size must be a number of hectares, like 2.5."
+    if value > FARM_SIZE_MAX_HA:
+        return None, f"Farm size can't be more than {FARM_SIZE_MAX_HA:,} hectares."
+    value = value.quantize(Decimal("0.01"))
+    if value <= 0:
+        return None, "Farm size must be more than 0 hectares. Leave it blank if you don't know it."
+    return value, ""
+
+
+def _owned_farm_or_403(request, farm_id):
+    # The farm, only if this account created it. Farmers added to a farm can
+    # use it but not change its details or its list of farmers.
+    farm = get_object_or_404(farms_for_user(request.user), farm_id=farm_id)
+    if farm.owner_id != request.user.id:
+        raise PermissionDenied
+    return farm
+
+
+@login_required
+def farm_update(request, farm_id):
+    # Saves the farm's estimated size (the only detail that can be changed here).
+    farm = _owned_farm_or_403(request, farm_id)
+    if request.method != "POST":
+        return redirect("farm_detail", farm_id=farm.farm_id)
+    size_ha, error = _parse_size_ha(request.POST.get("size_ha"))
+    if error:
+        messages.error(request, error)
+    else:
+        farm.size_ha = size_ha
+        farm.save(update_fields=["size_ha"])
+        messages.success(request, f"Farm size set to {size_ha} ha." if size_ha else "Farm size cleared.")
+    return redirect("farm_detail", farm_id=farm.farm_id)
+
+
+@login_required
+def farm_member_add(request, farm_id):
+    # Registers another farmer (an existing account) under this farm.
+    farm = _owned_farm_or_403(request, farm_id)
+    if request.method != "POST":
+        return redirect("farm_detail", farm_id=farm.farm_id)
+    username = request.POST.get("username", "").strip()
+    if not username:
+        messages.error(request, "Enter the username of the farmer to add.")
+        return redirect("farm_detail", farm_id=farm.farm_id)
+
+    target = User.objects.filter(username=username, is_active=True).first()
+    if target is None:
+        matches = list(User.objects.filter(username__iexact=username, is_active=True)[:2])
+        target = matches[0] if len(matches) == 1 else None
+    if target is None:
+        messages.error(request, f"No account has the username '{username}'. The farmer needs to register first.")
+    elif target.pk == farm.owner_id:
+        messages.error(request, "That account already owns this farm.")
+    elif FarmMember.objects.filter(farm=farm, user=target).exists():
+        messages.error(request, f"{target.username} is already registered under this farm.")
+    elif farms_for_user(target).filter(farm_id=farm.farm_id).exclude(pk=farm.pk).exists():
+        # Farm IDs are only unique per owner; two different farms with the same
+        # ID in one account would share page addresses and the map picker.
+        messages.error(
+            request,
+            f"{target.username} already has a different farm with ID '{farm.farm_id}'. "
+            "Give one of the two farms another ID first.",
+        )
+    else:
+        FarmMember.objects.create(farm=farm, user=target)
+        messages.success(request, f"{target.username} was added to {farm.name}.")
+    return redirect("farm_detail", farm_id=farm.farm_id)
+
+
+@login_required
+def farm_member_remove(request, farm_id, member_pk):
+    # The owner can remove any farmer; a farmer can remove themselves.
+    farm = get_object_or_404(farms_for_user(request.user), farm_id=farm_id)
+    if request.method != "POST":
+        return redirect("farm_detail", farm_id=farm.farm_id)
+    member = get_object_or_404(FarmMember, pk=member_pk, farm=farm)
+    if farm.owner_id != request.user.id and member.user_id != request.user.id:
+        raise PermissionDenied
+    name = member.user.username
+    member.delete()
+    if member.user_id == request.user.id and farm.owner_id != request.user.id:
+        messages.success(request, f"You left {farm.name}.")
+        return redirect("farm_list")
+    messages.success(request, f"{name} was removed from {farm.name}.")
+    return redirect("farm_detail", farm_id=farm.farm_id)
+
+
 @login_required
 def farm_detail(request, farm_id):
     # Displays details, stats, and trees for a single farm owned by the user.
-    farm = get_object_or_404(Farm, farm_id=farm_id, owner=request.user)
+    farm = get_object_or_404(farms_for_user(request.user), farm_id=farm_id)
     total, counts, pcts, diseased = farm.get_stats()
     disease_stats = _get_full_disease_stats(request, farm)
     trees_qs = farm.trees.all().order_by("tree_id")
@@ -1097,6 +1258,8 @@ def farm_detail(request, farm_id):
         "total": total, "counts": counts, "pcts": pcts, "diseased": diseased,
         "diseased_pct": round(diseased / total * 100, 1) if total else 0,
         "disease_stats": disease_stats,
+        "is_owner": farm.owner_id == request.user.id,
+        "members": farm.members.select_related("user"),
     })
     return render(request, "farm_detail.html", ctx)
 
@@ -1131,7 +1294,11 @@ def dashboard(request):
     )
     recent = [t.to_dict() for t in trees]
 
-    farm_count = Farm.objects.filter(owner=request.user).count()
+    farm_count = farms_for_user(request.user).count()
+    # Which farm has the most detected diseases, across every farm this account
+    # can open (shown on the dashboard whatever farm is selected in the sidebar,
+    # since it is a comparison between farms).
+    farm_ranking = _get_most_affected_farms(request, limit=5)
     scan_activity = _get_scan_activity(request, farm)
     effectiveness, recent_interventions = _get_intervention_effectiveness(request, farm)
     top_interventions = [e for e in effectiveness if e["treated"] > 0][:3]
@@ -1149,11 +1316,11 @@ def dashboard(request):
         # old .exclude(trees__disease="Healthy") dropped any farm that had
         # even one Healthy tree, because exclude() across a reverse FK
         # excludes the whole farm.)
-        "areas_with_cases": Farm.objects.filter(
-            owner=request.user,
+        "areas_with_cases": farms_for_user(request.user).filter(
             trees__in=RubberTree.objects.exclude(disease__in=get_healthy_names()),
         ).distinct().count() if not farm else (1 if diseased else 0),
         "farm_count": farm_count,
+        "farm_ranking": farm_ranking,
         "recent": recent,
         "scan_activity": scan_activity,
         "recent_interventions": recent_interventions[:6],
@@ -1227,7 +1394,7 @@ def farm_map(request):
     # needed to default to one — the sidebar keeps reflecting the user's
     # actual session-wide choice (which may genuinely be "All Farms").
     sidebar_farm = _get_farm_or_none(request)
-    all_user_farms = Farm.objects.filter(owner=request.user).order_by("farm_id")
+    all_user_farms = farms_for_user(request.user).order_by("farm_id")
 
     map_farm_id = request.GET.get("farm", "")
     map_farm = all_user_farms.filter(farm_id=map_farm_id).first() if map_farm_id else None
@@ -1241,20 +1408,41 @@ def farm_map(request):
         ctx.update({"page": "farm_map", "no_farms": True})
         return render(request, "farm_map.html", ctx)
 
-    total, counts, pcts, diseased = map_farm.get_stats()
-    diseased_pct = round(diseased / total * 100, 1) if total else 0
-
-    # Built fresh from the live DiseaseClass catalog (not the fixed-key
-    # counts dict above) so the filter dropdown, legend, and top-disease
-    # card all pick up newly added disease classes automatically -- same
-    # reasoning as RubberTree.color/disease_key.
-    raw_counts = dict(
-        map_farm.trees.values_list("disease").annotate(n=Count("id")).values_list("disease", "n")
+    # What the map counts as diseased is any tree with a disease on its trunk
+    # OR on its roots (the two models each give a result, see
+    # RubberTree.disease_names), so a tree with two diseases is one tree that
+    # appears under both of them. Grouped in the database, so a farm with
+    # thousands of trees is still a handful of rows here.
+    grouped = list(
+        map_farm.trees.values_list("disease", "root_condition")
+        .annotate(n=Count("id")).values_list("disease", "root_condition", "n")
     )
+    total = sum(n for _, _, n in grouped)
+    per_disease = {}      # disease name -> trees that have it
+    healthy_by_class = {}  # healthy class -> trees with no disease at all
+    diseased = multi_count = 0
+    for disease, root, n in grouped:
+        names = disease_names_for(disease, root)
+        if names:
+            diseased += n
+            if len(names) > 1:
+                multi_count += n
+            for name in names:
+                per_disease[name] = per_disease.get(name, 0) + n
+        else:
+            healthy_by_class[disease] = healthy_by_class.get(disease, 0) + n
+    healthy = total - diseased
+    healthy_pct = round(healthy / total * 100, 1) if total else 0
+    diseased_pct = round(diseased / total * 100, 1) if total else 0
+    counts = {"Healthy": healthy}
+
+    # Built fresh from the live DiseaseClass catalog so the filter dropdown,
+    # legend, and top-disease card all pick up newly added disease classes
+    # automatically -- same reasoning as RubberTree.color/disease_key.
     disease_stats = []
     top_disease = None
     for d in DiseaseClass.objects.all():
-        n = raw_counts.get(d.name, 0)
+        n = healthy_by_class.get(d.name, 0) if d.is_healthy else per_disease.get(d.name, 0)
         disease_stats.append({"name": d.name, "count": n, "color": d.color_hex, "is_healthy": d.is_healthy})
         if not d.is_healthy and (top_disease is None or n > top_disease["count"]):
             top_disease = {"name": d.name, "count": n, "color": d.color_hex}
@@ -1280,7 +1468,8 @@ def farm_map(request):
         "map_locked": not map_status["ready"],
         "map_progress_pct": min(100, round(map_status["usable"] / map_status["required"] * 100)),
         "total": total, "counts": counts, "diseased": diseased,
-        "healthy_pct": pcts["Healthy"], "diseased_pct": diseased_pct,
+        "healthy_pct": healthy_pct, "diseased_pct": diseased_pct,
+        "multi_count": multi_count,
         "disease_stats": disease_stats,
         "top_disease": top_disease,
     })
@@ -1290,11 +1479,27 @@ def farm_map(request):
             has_intervention=Exists(Intervention.objects.filter(tree=OuterRef("pk")))
         )
         farm_polygon = map_farm.get_boundary_polygon(raw_points)
+        bounds = _farm_map_bounds(map_farm, farm_polygon)
+
+        # Oldest tree first, so when two trees share a GPS fix the one that was
+        # scanned first keeps the tile (see farmmap/tiles.py).
+        markers = [t.to_marker_dict() for t in trees_qs.order_by("pk")]
+        on_map = [
+            (i, m["lat"], m["lng"]) for i, m in enumerate(markers)
+            if bounds["min_lat"] <= m["lat"] <= bounds["max_lat"] and bounds["min_lng"] <= m["lng"] <= bounds["max_lng"]
+        ]
+        assigned, tile_size_m, tile_ref_lat = tiles.assign_tiles(on_map)
+        for i, (row, col) in assigned.items():
+            markers[i]["tr"], markers[i]["tc"] = row, col
+
         ctx.update({
-            "markers_json": _json_for_script([t.to_marker_dict() for t in trees_qs]),
-            "map_bounds": _json_for_script(_farm_map_bounds(map_farm, farm_polygon)),
+            "markers_json": _json_for_script(markers),
+            "map_bounds": _json_for_script(bounds),
             "map_farm_boundary": _json_for_script(farm_polygon),
             "disease_colors_json": _json_for_script(disease_colors),
+            "tile_grid_json": _json_for_script({"size_m": tile_size_m, "ref_lat": tile_ref_lat}),
+            "heat_distance_m": settings.FARM_HEAT_DISTANCE_M,
+            "tile_size_m": tile_size_m,
         })
     return render(request, "farm_map.html", ctx)
 
@@ -1312,7 +1517,7 @@ def tree_marker_detail(request, tree_id):
             Prefetch("history", queryset=ScanHistory.objects.order_by("-date")),
             Prefetch("interventions", queryset=Intervention.objects.order_by("-date_performed")),
         )
-        .filter(tree_id=tree_id, farm__owner=request.user)
+        .filter(tree_id=tree_id, farm__in=farm_pks_for_user(request.user))
         .first()
     )
     if not tree:
@@ -1588,7 +1793,7 @@ def save_detection(request):
             pass  # bad/missing timestamp isn't worth failing the save over
 
     try:
-        farm = Farm.objects.get(pk=farm_pk, owner=request.user)
+        farm = farms_for_user(request.user).get(pk=farm_pk)
     except (Farm.DoesNotExist, ValueError, TypeError):
         return fail("This scan has no valid farm attached and can't be saved.")
 
@@ -1598,9 +1803,10 @@ def save_detection(request):
     # map bounds for everybody. Only checked once the farm has enough trees to
     # know where it is (FARM_DISTANCE_CHECK_MIN_TREES).
     far_km = _distance_from_farm_km(farm, tree_lat, tree_lng)
-    if far_km is not None and far_km > settings.FARM_MAX_DISTANCE_KM:
+    if far_km is not None and far_km > _farm_distance_limit_km(farm):
+        far_text = f"{round(far_km)} km" if far_km >= 2 else f"{round(far_km * 1000)} m"
         return fail(
-            f"This location is about {round(far_km)} km from the rest of this farm's trees, which usually "
+            f"This location is about {far_text} from the rest of this farm's trees, which usually "
             "means a bad GPS fix or the wrong farm. Check the farm, or retake the photo outdoors."
         )
 
@@ -1879,7 +2085,7 @@ def tree_details(request, tree_id):
     from django.http import Http404
     tree = (
         RubberTree.objects.select_related("farm")
-        .filter(tree_id=tree_id, farm__owner=request.user)
+        .filter(tree_id=tree_id, farm__in=farm_pks_for_user(request.user))
         .first()
     )
     if not tree:
@@ -1931,7 +2137,7 @@ def reports(request):
     recommendations = _get_recommendations(disease_breakdown, effectiveness)
 
     farm_summaries = []
-    for f in Farm.objects.filter(owner=request.user).order_by("farm_id"):
+    for f in farms_for_user(request.user).order_by("farm_id"):
         ft, fc, fp, fd = f.get_stats()
         farm_summaries.append({
             "farm": f, "total": ft, "counts": fc, "pcts": fp, "diseased": fd,
@@ -1978,7 +2184,7 @@ def interventions_map(request):
     ctx.update({
         "page": "interventions",
         "trees_json": _json_for_script([t.to_dict() for t in trees_qs]),
-        "intervention_count": Intervention.objects.filter(tree__farm__owner=request.user).count(),
+        "intervention_count": Intervention.objects.filter(tree__farm__in=farm_pks_for_user(request.user)).count(),
     })
     return render(request, "interventions_map.html", ctx)
 
@@ -1990,7 +2196,7 @@ def interventions_log(request):
     # them all on one page.
     farm = _get_farm_or_none(request)
     qs = Intervention.objects.select_related("tree", "tree__farm", "performed_by").filter(
-        tree__farm__owner=request.user
+        tree__farm__in=farm_pks_for_user(request.user)
     )
     if farm:
         qs = qs.filter(tree__farm=farm)
@@ -2044,7 +2250,7 @@ def intervention_tree_options(request):
     farm_pk = request.GET.get("farm_pk", "").strip()
     if not farm_pk.isdigit():
         return JsonResponse({"error": "Select a farm first."}, status=400)
-    farm = get_object_or_404(Farm, pk=int(farm_pk), owner=request.user)
+    farm = get_object_or_404(farms_for_user(request.user), pk=int(farm_pk))
 
     qs = farm.trees.annotate(
         has_intervention=Exists(Intervention.objects.filter(tree=OuterRef("pk")))
@@ -2105,7 +2311,7 @@ def intervention_create(request):
         messages.error(request, "Enter a valid date for this intervention.")
         return redirect("interventions_log")
 
-    farm = get_object_or_404(Farm, pk=int(farm_pk), owner=request.user)
+    farm = get_object_or_404(farms_for_user(request.user), pk=int(farm_pk))
     trees = RubberTree.objects.none()
 
     if selection_mode == "range":
@@ -2176,7 +2382,7 @@ def export_csv(request):
         writer.writerow([])
         writer.writerow(["Per-Farm Breakdown"])
         writer.writerow(["Farm ID", "Farm Name", "Owner", "Total Trees"] + [_safe_cell(n) for n in disease_names])
-        for f in Farm.objects.filter(owner=request.user).order_by("farm_id"):
+        for f in farms_for_user(request.user).order_by("farm_id"):
             f_stats = {d["name"]: d["count"] for d in _get_full_disease_stats(request, f)}
             writer.writerow(
                 [_safe_cell(f.farm_id), _safe_cell(f.name), _safe_cell(f.owner_name), f.trees.count()]
@@ -2231,7 +2437,7 @@ def export_excel(request):
         for cell in ws[ws.max_row]:
             cell.font = header_font
             cell.fill = header_fill
-        for f in Farm.objects.filter(owner=request.user).order_by("farm_id"):
+        for f in farms_for_user(request.user).order_by("farm_id"):
             f_stats = {d["name"]: d["count"] for d in _get_full_disease_stats(request, f)}
             ws.append(
                 [_safe_cell(f.farm_id), _safe_cell(f.name), _safe_cell(f.owner_name), f.trees.count()]
@@ -2270,7 +2476,7 @@ def export_pdf(request):
     farm_rows = None
     if not farm:
         per_farm = {}
-        grouped = (RubberTree.objects.filter(farm__owner=request.user)
+        grouped = (RubberTree.objects.filter(farm__in=farm_pks_for_user(request.user))
                    .values("farm__farm_id", "disease").annotate(n=Count("id")))
         for row in grouped:
             per_farm.setdefault(row["farm__farm_id"], {})[row["disease"]] = row["n"]
@@ -2278,10 +2484,10 @@ def export_pdf(request):
             {"farm_id": f.farm_id, "name": f.name,
              "total": sum(per_farm.get(f.farm_id, {}).values()),
              "counts": per_farm.get(f.farm_id, {})}
-            for f in Farm.objects.filter(owner=request.user).order_by("farm_id")
+            for f in farms_for_user(request.user).order_by("farm_id")
         ]
 
-    intervention_qs = Intervention.objects.select_related("tree", "tree__farm").filter(tree__farm__owner=request.user)
+    intervention_qs = Intervention.objects.select_related("tree", "tree__farm").filter(tree__farm__in=farm_pks_for_user(request.user))
     if farm:
         intervention_qs = intervention_qs.filter(tree__farm=farm)
     recent_interventions = [

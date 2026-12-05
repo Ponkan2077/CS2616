@@ -35,12 +35,13 @@
 <!-- Summary table -->
 <div class="card-rg mb-3" style="border-top-left-radius:0;border-top-right-radius:0;">
   <div class="table-responsive-rg">
-    <table class="table-rg" style="min-width:560px;">
+    <table class="table-rg" style="min-width:620px;">
       <thead>
         <tr>
           <th>FARM ID</th>
           <th>NAME</th>
           <th>OWNER</th>
+          <th>SIZE</th>
           <th>MAP</th>
           <th>TREES</th>
           <th aria-label="Actions"></th>
@@ -52,6 +53,7 @@
           <td><a href="{% url 'farm_detail' farm.farm_id %}" class="cell-id">{{ farm.farm_id }}</a></td>
           <td class="fw-semibold">{{ farm.name }}</td>
           <td class="text-muted">{{ farm.owner_name }}</td>
+          <td class="text-muted">{% if farm.size_ha %}{{ farm.size_ha|floatformat:"-2" }} ha{% else %}—{% endif %}</td>
           <td class="text-muted">
             {% if farm.map_status.ready %}Ready
             {% elif farm.map_status.reason == "collinear" %}Needs a spot off the line
@@ -65,7 +67,7 @@
           </td>
         </tr>
         {% empty %}
-        <tr><td colspan="6" class="text-center text-muted py-4">
+        <tr><td colspan="7" class="text-center text-muted py-4">
           {% if search_q %}
           No farms match "{{ search_q }}". <a href="{% url 'farm_list' %}">Clear the search</a> to see all of them.
           {% else %}
@@ -119,6 +121,11 @@
         {% if farm.full_address != "—" %}
         <div class="text-muted mb-1 text-sm-rg">
           <i class="bi bi-pin-map-fill"></i> {{ farm.full_address }}
+        </div>
+        {% endif %}
+        {% if farm.size_ha %}
+        <div class="text-muted mb-1 text-sm-rg">
+          <i class="bi bi-aspect-ratio"></i> About {{ farm.size_ha|floatformat:"-2" }} ha (estimate)
         </div>
         {% endif %}
         <div class="text-muted mb-3 text-sm-rg">
@@ -185,6 +192,11 @@
             <label for="owner_name">Owner Name <span class="text-muted">(optional)</span></label>
             <input type="text" name="owner_name" id="owner_name" class="form-control-rg" placeholder="e.g. Juan Dela Cruz" maxlength="100" aria-describedby="owner-help">
             <div id="owner-help" class="text-muted mt-1 text-sm-rg">Leave blank to use your account name.</div>
+          </div>
+          <div class="auth-field">
+            <label for="size_ha">Estimated farm size in hectares <span class="text-muted">(optional)</span></label>
+            <input type="text" name="size_ha" id="size_ha" class="form-control-rg" inputmode="decimal" placeholder="e.g. 2.5" maxlength="12" aria-describedby="size-help">
+            <div id="size-help" class="text-muted mt-1 text-sm-rg">A rough guess is fine. It helps the app tell which photos were taken on this farm. You can change it later.</div>
           </div>
           <div class="text-muted text-sm-rg">
             <i class="bi bi-info-circle"></i> No address needed. The farm's map shows once {{ map_min_points }} GPS locations have been captured from scans or bulk-uploaded photos, and its center and border come from those locations.

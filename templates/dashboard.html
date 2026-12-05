@@ -62,6 +62,33 @@
   </div>
 </div>
 
+{% if farm_ranking and farm_ranking.0.diseased %}
+<!-- Which farm has the most detected diseases (across every farm on this account) -->
+<div class="card-rg mb-3" id="most-affected-farm">
+  <div class="card-header-rg"><i class="bi bi-bar-chart-line-fill"></i> Farm with the Most Diseases <span class="text-muted" style="font-weight:400;">— diseased trees per farm</span></div>
+  <div class="card-body-rg">
+    {% with top=farm_ranking.0 %}
+    <p class="mb-3">
+      <a href="{% url 'farm_detail' top.farm_id %}" class="fw-bold">{{ top.label }}</a>
+      has the most: <b>{{ top.diseased }}</b> diseased tree{{ top.diseased|pluralize }}
+      ({{ top.diseased_pct }}% of {{ top.total }}){% if top.top_disease %}, mostly
+      <span class="stat-dot" style="--c:{{ top.top_disease_color }};" aria-hidden="true"></span>{{ top.top_disease }}{% endif %}.
+      {% if top.disease_types > 1 %}<span class="text-muted">{{ top.disease_types }} different diseases found.</span>{% endif %}
+    </p>
+    {% endwith %}
+    {% for a in farm_ranking %}
+    <div class="affected-row">
+      <div class="affected-label" title="{{ a.label }}"><a href="{% url 'farm_detail' a.farm_id %}" class="link-plain">{{ a.label }}</a></div>
+      <div class="affected-bar-track" role="img" aria-label="{{ a.diseased }} diseased trees of {{ a.total }}">
+        <div class="affected-bar-fill" style="width:{{ a.bar_pct }}%;"></div>
+      </div>
+      <div class="affected-count">{{ a.diseased }}</div>
+    </div>
+    {% endfor %}
+  </div>
+</div>
+{% endif %}
+
 <!-- Disease Distribution + Severity Breakdown -->
 {% if total %}
 <div class="row g-3 mb-3">

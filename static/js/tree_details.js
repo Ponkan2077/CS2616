@@ -68,9 +68,7 @@ function renderMiniMap(tree, farmBoundary) {
     ...(farmBounds ? { maxBounds: farmBounds, maxBoundsViscosity: 0.8 } : {}),
   }).setView([tree.lat, tree.lng], 17);
 
-  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-    attribution: '© OpenStreetMap',
-  }).addTo(tdMap);
+  RG.baseTileLayer().addTo(tdMap);
 
   L.control.scale({ metric: true, imperial: false, position: 'bottomleft' }).addTo(tdMap);
 

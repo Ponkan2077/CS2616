@@ -46,9 +46,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const map = L.map("dashboard-mini-map", { zoomControl: true, scrollWheelZoom: false })
     .setView([defaultLat, defaultLng], 13);
-  L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-    attribution: "© OpenStreetMap", maxZoom: 19,
-  }).addTo(map);
+  RG.baseTileLayer({ maxZoom: 19 }).addTo(map);
 
   const detailCache = {};
   const circles = [];

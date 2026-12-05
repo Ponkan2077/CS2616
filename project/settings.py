@@ -67,6 +67,7 @@ TEMPLATES = [
                 'django.contrib.auth.context_processors.auth',
                 'django.contrib.messages.context_processors.messages',
                 'farmmap.context_processors.static_version',
+                'farmmap.context_processors.map_tiles',
             ],
         },
     },
@@ -126,6 +127,24 @@ STATIC_URL = '/static/'
 STATICFILES_DIRS = [BASE_DIR / 'static']
 STATIC_ROOT = BASE_DIR / 'staticfiles'  # for PythonAnywhere collectstatic
 
+# Browsers send the Referer header on cross-origin requests only if the page's
+# Referrer-Policy allows it. Django's default ("same-origin") sends none, so the
+# map-tile requests to OpenStreetMap arrived with no Referer, and OpenStreetMap's
+# tile usage policy blocks those ("Access blocked: Referer is required").
+# This sends just the site's address (no page path) to other sites.
+SECURE_REFERRER_POLICY = 'strict-origin-when-cross-origin'
+
+# Street-map tile service. OpenStreetMap's public servers are fine for a thesis
+# demo but are not meant for heavy or commercial use. To switch, set these
+# environment variables (PythonAnywhere: Web tab -> Environment variables) and
+# reload -- no code change. Details in farmmap/map_tiles.py.
+#   MAP_TILE_PROVIDER = osm | maptiler | stadia | custom
+#   MAP_TILE_API_KEY  = <key from the provider's dashboard>
+MAP_TILE_PROVIDER = os.environ.get('MAP_TILE_PROVIDER', 'osm')
+MAP_TILE_API_KEY = os.environ.get('MAP_TILE_API_KEY', '')
+MAP_TILE_URL = os.environ.get('MAP_TILE_URL', '')
+MAP_TILE_ATTRIBUTION = os.environ.get('MAP_TILE_ATTRIBUTION', '')
+
 # Cache-busting suffix appended to every static JS/CSS <script>/<link> tag
 # as ?v=<STATIC_VERSION> (see farmmap/context_processors.py). Computed once
 # when this process starts, so it changes on its own every time the app is
@@ -161,6 +180,20 @@ GPS_MAX_ACCURACY_M = 50
 # Only checked once the farm has FARM_DISTANCE_CHECK_MIN_TREES trees.
 FARM_MAX_DISTANCE_KM = 5
 FARM_DISTANCE_CHECK_MIN_TREES = 10
+# When a farm has an estimated size (hectares), the limit above tightens to
+# FARM_SIZE_DISTANCE_FACTOR times the radius of a circle of that area, so a
+# photo taken on another farm is refused even if it is only a few hundred
+# metres away. Never below FARM_MIN_DISTANCE_KM (size estimates are rough).
+FARM_SIZE_DISTANCE_FACTOR = 3
+FARM_MIN_DISTANCE_KM = 0.5
+
+# Farm map tiles: each tree gets its own square tile on the heatmap. The edge
+# is kept between 2.6 m and 3 m (see farmmap/tiles.py).
+FARM_TILE_SIZE_M = 3.0
+# How far (metres) the heatmap tints the tiles around a diseased tree's own
+# tile. A placeholder until the expert gives the real distance; the Heatmap
+# panel has a slider so different values can be tried on a farm.
+FARM_HEAT_DISTANCE_M = 6
 
 # How long (seconds) the signed result from /detection/analyze/ stays valid
 # for /detection/save/, so the model isn't run a second time at save.

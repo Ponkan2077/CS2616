@@ -33,6 +33,9 @@ urlpatterns = [
     path('farms/', views.farm_list, name='farm_list'),
     path('farms/create/', views.farm_create, name='farm_create'),
     path('farms/<str:farm_id>/', views.farm_detail, name='farm_detail'),
+    path('farms/<str:farm_id>/update/', views.farm_update, name='farm_update'),
+    path('farms/<str:farm_id>/farmers/add/', views.farm_member_add, name='farm_member_add'),
+    path('farms/<str:farm_id>/farmers/<int:member_pk>/remove/', views.farm_member_remove, name='farm_member_remove'),
 
     # Farm selection
     path('select-farm/', views.select_farm, name='select_farm'),

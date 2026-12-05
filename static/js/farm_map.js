@@ -1,19 +1,21 @@
-// Colours: disease colours come from the data (tree.color). Everything else
-// (marker outlines, farm boundary, the severity heat ramp, intervention status,
-// the heat dots) is read from the CSS variables through window.RG (theme.js)
-// and re-read on "themechange", when the markers, boundary and heat layer are
-// rebuilt for the new theme.
+// Colours: disease colours come from the data (the colour set for each disease
+// in the admin), shown on this map in a lighter shade (see lighten()). Everything
+// else (marker outlines, farm boundary, intervention status, tile grid) is read
+// from the CSS variables through window.RG (theme.js) and re-read on
+// "themechange", when the markers, boundary and heat layer are rebuilt.
 //
 // How the map is organised
 //   * The farm is split into REGIONS (a few dozen trees each). In the Markers
 //     and Interventions views every region is one circle on the map; clicking
 //     it zooms in to that region and shows its individual trees where they
 //     really are. "All regions" (or the reset button) zooms back out.
-//   * The Heatmap view paints one smooth surface over the farm outline
-//     (green = no cases nearby, yellow to red = the worst tree nearby) with a
-//     clickable dot for every tree on top.
-//   * Clicking any tree dot opens a small snapshot of that tree with a button
-//     to its full page.
+//   * The Heatmap view is a grid of square TILES (about 3 m, see
+//     farmmap/tiles.py), one tile for each tree. A tile is coloured by the
+//     tree's disease, all diseases on one map. A tree with more than one
+//     disease gets a tile split in two colours with an outline. Tiles near a
+//     diseased tree (within the distance slider) get a lighter tint.
+//   * Clicking any tree dot or tile opens a small snapshot of that tree with a
+//     button to its full page.
 
 // Shared canvas renderer for every circle marker on this map — draws all
 // visible markers into one <canvas> instead of one DOM element per tree.
@@ -30,116 +32,187 @@ function esc(value) {
 }
 
 // ------------------------------------------------------------
-// Severity scale
+// Colours on the map
 // ------------------------------------------------------------
-// Same tier cutoffs as RubberTree.severity_label on the server and
-// everywhere else in the app: Mild < 34, Moderate < 67, Severe >= 67.
-const SEVERITY_MODERATE_FROM = 34;
-const SEVERITY_SEVERE_FROM = 67;
-// Where the ramp turns from "no cases" green into the mild yellow.
-const SEVERITY_MILD_AT = 6;
+// Disease colours are pulled toward white by this much on the map, so dots,
+// tiles and rings are easy on the eyes over streets and satellite photos.
+const MAP_LIGHTEN = 0.3;
+// The heatmap fills whole cells, so it uses a much bolder shade than the dots (easier to see in both themes).
+const HEAT_LIGHTEN = 0.05;
+const HEX_RE = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
 
-function severityTier(score) {
-  if (score < SEVERITY_MODERATE_FROM) return 'mild';
-  if (score < SEVERITY_SEVERE_FROM) return 'moderate';
-  return 'severe';
+function hexToRgb(hex) {
+  let h = String(hex || '').trim();
+  if (!HEX_RE.test(h)) return null;
+  h = h.slice(1);
+  if (h.length === 3) h = h.split('').map(ch => ch + ch).join('');
+  return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
 }
 
-// Heat ramp keyed on severity score: green where there are no cases, then each
-// tier starts on its --sev-* token from style.css (yellow, orange, red) and
-// the top end runs to the --sev-peak token, so the worst cases are the most
-// vivid thing on the map. Read from the CSS each time the theme changes (the
-// light and dark tiers differ).
-let severityStopsCache = null;
-
-function severityStops() {
-  if (!severityStopsCache) {
-    const t = RG.tokens();
-    severityStopsCache = [
-      { at: 0,   rgb: RG.toRgb(t.sevNone) },
-      { at: SEVERITY_MILD_AT, rgb: RG.toRgb(t.sevMild) },
-      { at: SEVERITY_MODERATE_FROM, rgb: RG.toRgb(t.sevModerate) },
-      { at: SEVERITY_SEVERE_FROM,   rgb: RG.toRgb(t.sevSevere) },
-      { at: 100, rgb: RG.toRgb(t.sevPeak) },
-    ];
-  }
-  return severityStopsCache;
+// [r, g, b] of a #hex colour in its lighter map shade, or null if it isn't a hex colour.
+function lightRgb(hex, amount = MAP_LIGHTEN) {
+  const rgb = hexToRgb(hex);
+  return rgb ? rgb.map(v => Math.round(v + (255 - v) * amount)) : null;
 }
 
-function severityRgb(score) {
-  const stops = severityStops();
-  const s = Math.min(Math.max(score, 0), 100);
-  for (let i = 1; i < stops.length; i++) {
-    const a = stops[i - 1], b = stops[i];
-    if (s <= b.at) {
-      const t = (s - a.at) / (b.at - a.at);
-      return a.rgb.map((v, k) => Math.round(v + (b.rgb[k] - v) * t));
+// The same as a CSS colour string; anything that isn't a plain hex colour is returned unchanged.
+function lighten(hex, amount = MAP_LIGHTEN) {
+  const rgb = lightRgb(hex, amount);
+  return rgb ? `rgb(${rgb.join(', ')})` : hex;
+}
+
+// ------------------------------------------------------------
+// Which diseases a tree has
+// ------------------------------------------------------------
+// The server sends `diseases` (every disease on the tree: trunk and roots) and
+// `disease_colors` (one colour each). A tree with two of them is "multi". The
+// fallbacks keep an older payload (only `disease`/`is_healthy`) working.
+const MULTI_FILTER = '__multi__';   // value of the "Multiple diseases" filter option
+
+const diseaseList = t => (Array.isArray(t.diseases) ? t.diseases : (t.is_healthy ? [] : [t.disease]));
+const isDiseased = t => diseaseList(t).length > 0;
+const diseaseColorList = t => (
+  Array.isArray(t.disease_colors) && t.disease_colors.length ? t.disease_colors : (t.is_healthy ? [] : [t.color])
+);
+// The colour a tree's dot is filled with: its first disease, or the healthy colour.
+const treeColor = t => diseaseColorList(t)[0] || t.color;
+
+// Does a tree pass the disease filter? A disease name matches any tree that has it
+// (trunk or roots); a healthy class matches trees of that class with no disease at all.
+function matchesDiseaseFilter(t, d) {
+  if (!d) return true;
+  if (d === MULTI_FILTER) return !!t.is_multi;
+  if (diseaseList(t).includes(d)) return true;
+  return !isDiseased(t) && t.disease === d;
+}
+
+// ------------------------------------------------------------
+// The tile grid
+// ------------------------------------------------------------
+// Same maths as farmmap/tiles.py (tile_bounds / snap): the server decides which
+// (row, col) tile each tree has; the page only turns a tile back into corners
+// and a click position into a tile.
+const EARTH_RADIUS_M = 6371008.8;
+const RAD = Math.PI / 180;
+
+function tileOf(lat, lng, grid) {
+  const x = lng * RAD * EARTH_RADIUS_M * Math.cos(grid.ref_lat * RAD);
+  const y = lat * RAD * EARTH_RADIUS_M;
+  return [Math.floor(y / grid.size_m), Math.floor(x / grid.size_m)];
+}
+
+function tileCorners(r, c, grid) {
+  const k = Math.cos(grid.ref_lat * RAD);
+  const s = grid.size_m;
+  return {
+    south: (r * s / EARTH_RADIUS_M) / RAD,
+    north: ((r + 1) * s / EARTH_RADIUS_M) / RAD,
+    west: (c * s / (EARTH_RADIUS_M * k)) / RAD,
+    east: ((c + 1) * s / (EARTH_RADIUS_M * k)) / RAD,
+  };
+}
+
+// One number per (row, col), for Map/Set lookups. Rows and columns stay far below 1e7.
+const tileKey = (r, c) => (r + 1e7) * 2e7 + (c + 1e7);
+
+// The heat field. Every diseased tile spreads heat to the tiles around it: full strength
+// on its own tile, fading to nothing `distM` metres away (centre to centre). A tile's heat
+// is the sum from all the diseased trees near it, so the middle of a cluster is deeper than
+// its edge. A tile takes the colour of the disease that adds the most heat to it.
+//   - Each diseased tile gets `.v`: its heat from 0 to 1, relative to the hottest tile.
+//   - Returns [{ r, c, rgb, a }]: the surrounding tiles that are not diseased themselves
+//     (a = heat from 0 to 1). It is [] when `showNear` is false.
+// A distance under one tile spreads nothing, so every diseased tile is at full heat.
+function heatField(tiles, grid, distM, showNear) {
+  const size = grid.size_m;
+  const reach = Math.max(0, Math.floor(distM / size));
+  const fade = distM + size;
+  const sick = tiles.filter(t => t.on);
+  const sickByKey = new Map(sick.map(t => [tileKey(t.r, t.c), t]));
+  const cells = new Map();
+  for (const t of sick) {
+    const cols = t.colors.slice(0, 2);
+    for (let dr = -reach; dr <= reach; dr++) {
+      for (let dc = -reach; dc <= reach; dc++) {
+        const d = Math.hypot(dr, dc) * size;
+        if (d > distM && (dr || dc)) continue;
+        const w = Math.max(0, 1 - d / fade);
+        const key = tileKey(t.r + dr, t.c + dc);
+        let cell = cells.get(key);
+        if (!cell) { cell = { r: t.r + dr, c: t.c + dc, heat: 0, by: new Map() }; cells.set(key, cell); }
+        cell.heat += w;
+        for (const rgb of cols) {
+          const id = rgb.join(',');
+          const e = cell.by.get(id) || { rgb, w: 0 };
+          e.w += w / cols.length;
+          cell.by.set(id, e);
+        }
+      }
     }
   }
-  return stops[stops.length - 1].rgb;
-}
-
-// CSS gradient for the legend bar, built from the same stops the map uses so
-// the legend can never drift from what's drawn.
-function severityGradientCss() {
-  const stops = severityStops().map(s => `rgb(${s.rgb.join(',')}) ${s.at}%`);
-  return `linear-gradient(to right, ${stops.join(', ')})`;
-}
-
-// Ink for the tree dots drawn on top of the heatmap and the "worst case" ring:
-// light on the dark basemap, dark on the light one.
-function heatInk() {
-  const t = RG.tokens();
-  return RG.theme() === 'light' ? t.mapRing : t.mapRingInv;
-}
-function heatInkEdge() {
-  const t = RG.tokens();
-  return RG.theme() === 'light' ? t.mapRingInv : t.mapRing;
+  let hottest = 0;
+  cells.forEach(cell => { hottest = Math.max(hottest, cell.heat); });
+  const near = [];
+  cells.forEach((cell, key) => {
+    const v = hottest ? cell.heat / hottest : 0;
+    const own = sickByKey.get(key);
+    if (own) { own.v = v; return; }
+    if (!showNear) return;
+    let best = null, most = -1;
+    cell.by.forEach(e => { if (e.w > most) { most = e.w; best = e.rgb; } });
+    near.push({ r: cell.r, c: cell.c, rgb: best, a: v });
+  });
+  return near;
 }
 
 // ------------------------------------------------------------
-// SeverityHeatLayer
+// TileHeatLayer
 // ------------------------------------------------------------
-// A smooth "zone map" of the farm, like the field maps used in precision
-// agriculture: the surface is clipped to the farm outline, green where no
-// case is near and warming through yellow and orange to red toward the worst
-// trees.
-//
-// How the colour is chosen (it is the WORST tree nearby, never a sum):
-//   * Each diseased tree casts a soft bump of its own severity. A cell of a
-//     coarse grid takes the highest bump reaching it, so a dense patch of
-//     mild trees stays yellow and never turns red just because it is crowded.
-//   * The bump radius is a real distance in meters (converted to pixels at
-//     the current zoom), so the picture stays truthful as you zoom.
-//   * The grid is then stretched to the map with smoothing, which gives the
-//     soft gradient instead of visible squares.
-// The tree dots themselves are real markers (see buildHeatDot), not part of
-// this layer, so they can be clicked.
-const SeverityHeatLayer = L.Layer.extend({
-  options: { pane: 'heatPane', padding: 0.25 },
+// Paints the tiles on one canvas that follows the map, as a matrix: square cells that
+// touch, a hairline grid over them, and a depth of colour that follows the heat field.
+// Each tile is { r, c, tree, on, multi, v, colors: [[r, g, b], ...] }:
+//   on     the tree is diseased (and passes the disease filter): a strong tile in its
+//          disease colour, deeper where more diseased trees are near (v, 0 to 1)
+//   multi  more than one disease: split on the diagonal in two colours
+//   other  a healthy tree (or one filtered out): a quiet neutral tile
+// plus the "near" tiles from heatField(): the cells around diseased trees, tinted from
+// pale to deep with their heat. Every tile is placed from its (row, col) with one linear
+// mapping, so thousands of tiles stay cheap.
+const TileHeatLayer = L.Layer.extend({
+  options: { pane: 'heatPane', padding: 0.15 },
 
-  initialize(points, options) {
-    this._points = points;       // [{ lat, lng, sev }]
-    this._spreadM = 14;          // bump radius in meters
-    this._clip = null;           // farm outline [[lat, lng], ...]
-    this._lut = null;
+  initialize(grid, options) {
+    this._grid = grid;
+    this._tiles = [];
+    this._byKey = new Map();
+    this._near = [];
+    this._neutral = [128, 128, 128];
+    this._dark = true;
     L.setOptions(this, options);
   },
 
-  setSpread(meters) {
-    this._spreadM = meters;
+  setTiles(tiles) {
+    this._tiles = tiles;
+    this._byKey = new Map(tiles.map(t => [tileKey(t.r, t.c), t]));
     this._draw();
   },
 
-  setClip(latlngs) {
-    this._clip = latlngs;
+  setNear(near) {
+    this._near = near;
     this._draw();
   },
 
-  // Drops the cached colour table and redraws, after the theme (and so the ramp) changed.
-  refreshColors() {
-    this._lut = null;
+  // neutral: colour of healthy tiles ([r, g, b]); dark: the basemap under the tiles is a dark one.
+  setPalette(neutral, dark) {
+    this._neutral = neutral;
+    this._dark = !!dark;
     this._draw();
+  },
+
+  // The tile under a map position, or undefined.
+  tileAt(latlng) {
+    const [r, c] = tileOf(latlng.lat, latlng.lng, this._grid);
+    return this._byKey.get(tileKey(r, c));
   },
 
   onAdd(map) {
@@ -192,126 +265,78 @@ const SeverityHeatLayer = L.Layer.extend({
     L.DomUtil.setTransform(this._canvas, topLeftOffset, scale);
   },
 
-  // Bump radius in pixels: the real-world spread converted at the current
-  // zoom, kept within a range that stays visible zoomed out and doesn't
-  // flood the screen zoomed in.
-  _radiusPx() {
-    const lat = this._map.getCenter().lat;
-    const metersPerPx = 40075016.686 * Math.cos(lat * Math.PI / 180)
-      / (256 * Math.pow(2, this._map.getZoom()));
-    return Math.min(Math.max(this._spreadM / metersPerPx, 10), 220);
-  },
-
-  // 256-step colour table for the 0-100 field: [r, g, b, alpha]. The surface
-  // is see-through enough for the streets or satellite photo to show, and more
-  // opaque toward the hot end so the worst spots stand out.
-  _colorLut() {
-    if (this._lut) return this._lut;
-    const lut = [];
-    for (let i = 0; i < 256; i++) {
-      const v = (i / 255) * 100;
-      const [r, g, b] = severityRgb(v);
-      const a = Math.round(255 * (0.4 + 0.5 * Math.min(1, v / 55)));
-      lut.push([r, g, b, a]);
-    }
-    this._lut = lut;
-    return lut;
-  },
-
   _draw() {
     if (!this._map || !this._canvas || !this._min) return;
-    const map = this._map;
+    const map = this._map, g = this._grid;
     const ctx = this._canvas.getContext('2d');
     const w = this._size.x, h = this._size.y;
     ctx.setTransform(this._dpr, 0, 0, this._dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
-    ctx.save();
 
-    // Keep the surface inside the farm outline so it reads as the field itself.
-    if (this._clip && this._clip.length > 2) {
-      ctx.beginPath();
-      this._clip.forEach((ll, i) => {
-        const p = map.latLngToLayerPoint(ll).subtract(this._min);
-        if (i) ctx.lineTo(p.x, p.y); else ctx.moveTo(p.x, p.y);
-      });
-      ctx.closePath();
-      ctx.clip();
+    // One linear mapping from (row, col) to canvas pixels, anchored on the tile
+    // in the middle of the view. Over a farm the error is a small fraction of a pixel.
+    const mid = map.getCenter();
+    const [r0, c0] = tileOf(mid.lat, mid.lng, g);
+    const a = tileCorners(r0, c0, g);
+    const nw = map.latLngToLayerPoint([a.north, a.west]).subtract(this._min);
+    const se = map.latLngToLayerPoint([a.south, a.east]).subtract(this._min);
+    const tw = se.x - nw.x, th = se.y - nw.y;
+    if (!(tw > 0) || !(th > 0)) return;
+
+    const rgba = (rgb, alpha) => `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${alpha})`;
+    const cellAt = (r, c) => [nw.x + (c - c0) * tw, nw.y - (r - r0) * th];   // a higher row is further north, i.e. further up
+    const inView = (x, y) => x + tw >= 0 && y + th >= 0 && x <= w && y <= h;
+    const drawn = [];
+
+    // 1. The cells around diseased trees, pale to deep with their heat.
+    for (const n of this._near) {
+      const [x, y] = cellAt(n.r, n.c);
+      if (!inView(x, y)) continue;
+      ctx.fillStyle = rgba(n.rgb, 0.12 + 0.62 * n.a);
+      ctx.fillRect(x, y, tw, th);
+      drawn.push([x, y]);
     }
 
-    // A coarse grid (about 5px cells, coarser on a very large map) of "worst
-    // severity reaching this cell".
-    let cell = 5;
-    while ((w / cell) * (h / cell) > 70000) cell += 1;
-    const gw = Math.ceil(w / cell) + 1, gh = Math.ceil(h / cell) + 1;
-    const field = new Float32Array(gw * gh);
-    const R = this._radiusPx();
-    const rc = R / cell, rc2 = rc * rc;
+    // 2. Healthy trees (and trees filtered out): quiet neutral cells.
+    const sick = [];
+    for (const t of this._tiles) {
+      if (t.on) { sick.push(t); continue; }
+      if (tw < 4) continue;                          // too small to be worth drawing
+      const [x, y] = cellAt(t.r, t.c);
+      if (!inView(x, y)) continue;
+      ctx.fillStyle = rgba(this._neutral, this._dark ? 0.14 : 0.12);
+      ctx.fillRect(x, y, tw, th);
+      drawn.push([x, y]);
+    }
 
-    for (const p of this._points) {
-      const pt = map.latLngToLayerPoint([p.lat, p.lng]).subtract(this._min);
-      if (pt.x < -R || pt.y < -R || pt.x > w + R || pt.y > h + R) continue;
-      const cx = pt.x / cell - 0.5, cy = pt.y / cell - 0.5;   // cell centres sit half a cell in
-      const x0 = Math.max(0, Math.floor(cx - rc)), x1 = Math.min(gw - 1, Math.ceil(cx + rc));
-      const y0 = Math.max(0, Math.floor(cy - rc)), y1 = Math.min(gh - 1, Math.ceil(cy + rc));
-      for (let y = y0; y <= y1; y++) {
-        const dy = y - cy;
-        for (let x = x0; x <= x1; x++) {
-          const dx = x - cx;
-          const d2 = (dx * dx + dy * dy) / rc2;
-          if (d2 >= 1) continue;
-          const k = 1 - d2;                 // smooth bump: 1 at the tree, 0 at the edge
-          const v = p.sev * k * k;
-          const i = y * gw + x;
-          if (v > field[i]) field[i] = v;
-        }
+    // 3. Diseased trees: strong, a little deeper where more diseased trees are near.
+    for (const t of sick) {
+      const [x, y] = cellAt(t.r, t.c);
+      if (!inView(x, y)) continue;
+      const alpha = 0.55 + 0.45 * (t.v == null ? 1 : t.v);
+      if (t.multi && t.colors.length > 1) {
+        // Two diseases: the first above the diagonal, the second below it.
+        ctx.fillStyle = rgba(t.colors[0], alpha);
+        ctx.fillRect(x, y, tw, th);
+        ctx.fillStyle = rgba(t.colors[1], alpha);
+        ctx.beginPath(); ctx.moveTo(x + tw, y); ctx.lineTo(x + tw, y + th); ctx.lineTo(x, y + th); ctx.closePath(); ctx.fill();
+      } else {
+        ctx.fillStyle = rgba(t.colors[0] || this._neutral, alpha);
+        ctx.fillRect(x, y, tw, th);
       }
+      drawn.push([x, y]);
     }
 
-    const lut = this._colorLut();
-    const grid = this._grid || (this._grid = document.createElement('canvas'));
-    grid.width = gw; grid.height = gh;
-    const gctx = grid.getContext('2d');
-    const img = gctx.createImageData(gw, gh);
-    for (let i = 0; i < field.length; i++) {
-      const c = lut[Math.min(255, (field[i] * 2.55) | 0)];
-      const o = i * 4;
-      img.data[o] = c[0]; img.data[o + 1] = c[1]; img.data[o + 2] = c[2]; img.data[o + 3] = c[3];
+    // 4. One hairline grid over every cell, the same everywhere (none when cells are too small to show it).
+    if (tw >= 8) {
+      ctx.strokeStyle = this._dark ? 'rgba(0,0,0,0.6)' : 'rgba(35,40,38,0.38)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (const [x, y] of drawn) ctx.rect(Math.round(x) + 0.5, Math.round(y) + 0.5, Math.round(tw), Math.round(th));
+      ctx.stroke();
     }
-    gctx.putImageData(img, 0, 0);
-
-    // Stretched up with smoothing: this is what turns the grid into a soft surface.
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(grid, 0, 0, gw * cell, gh * cell);
-    ctx.restore();
   },
 });
-
-// Median distance (meters) from a tree to its nearest neighbor. Used to size
-// the heat bumps from how closely this farm is actually planted, so they
-// overlap just enough to read as a continuous surface. Sampled so a farm
-// with thousands of trees stays instant.
-function medianNearestNeighborMeters(points) {
-  if (points.length < 2) return 6;
-  const ky = 111320;
-  const kx = 111320 * Math.cos(points[0].lat * Math.PI / 180);
-  const xs = points.map(p => p.lng * kx);
-  const ys = points.map(p => p.lat * ky);
-  const step = Math.max(1, Math.floor(points.length / 400));
-  const nearest = [];
-  for (let i = 0; i < points.length; i += step) {
-    let best = Infinity;
-    for (let j = 0; j < points.length; j++) {
-      if (j === i) continue;
-      const dx = xs[i] - xs[j], dy = ys[i] - ys[j];
-      const d = dx * dx + dy * dy;
-      if (d < best) best = d;
-    }
-    nearest.push(Math.sqrt(best));
-  }
-  nearest.sort((a, b) => a - b);
-  return nearest[nearest.length >> 1];
-}
 
 // ------------------------------------------------------------
 // Regions
@@ -440,19 +465,32 @@ function openTreePopup(map, tree, latlng, popupInsets) {
 // Builds one canvas-rendered circle marker for a tree.
 // Healthy trees are drawn small and soft, diseased ones larger and solid, so on
 // a farm that is mostly healthy the sick trees are what the eye lands on.
+// Disease colours are shown in their lighter map shade (see lighten()).
 function buildTreeCircleMarker(tree) {
-  const healthy = !!tree.is_healthy;
+  const healthy = !isDiseased(tree);
   const marker = L.circleMarker([tree.lat, tree.lng], {
     renderer: FARM_MAP_CANVAS,
     radius: healthy ? 4.5 : 7,
     weight: healthy ? 1.25 : 2,
     color: RG.tokens().mapRing,   // dark border so markers stay visible against both basemaps
     opacity: healthy ? 0.7 : 1,
-    fillColor: tree.color || RG.tokens().secondary,
+    fillColor: lighten(treeColor(tree)) || RG.tokens().secondary,
     fillOpacity: healthy ? 0.6 : 0.95,
   });
   marker.tree = tree;
   return marker;
+}
+
+// The extra indicator for a tree with more than one disease: a ring around its
+// dot in the colour of the second disease (the dot is the first). Not clickable;
+// the dot inside it is.
+function buildMultiRing(tree) {
+  const colors = diseaseColorList(tree);
+  return L.circleMarker([tree.lat, tree.lng], {
+    renderer: FARM_MAP_CANVAS, interactive: false,
+    radius: 12, weight: 3.5, opacity: 0.95, fill: false,
+    color: lighten(colors[1] || colors[0]),
+  });
 }
 
 // Intervention status colours: needs action = the danger colour, treated = the
@@ -479,24 +517,10 @@ function buildInterventionCircleMarker(tree) {
   return marker;
 }
 
-// The dot for one tree in the heatmap view. Every tree gets one, so every tree
-// can be clicked; trees with the disease being mapped are bigger and outlined.
-function buildHeatDot(tree, selected) {
-  const marker = L.circleMarker([tree.lat, tree.lng], selected ? {
-    renderer: FARM_MAP_CANVAS, radius: 4.5, weight: 1.5,
-    color: heatInkEdge(), opacity: 1, fillColor: heatInk(), fillOpacity: 0.95,
-  } : {
-    renderer: FARM_MAP_CANVAS, radius: 2.6, stroke: false,
-    fillColor: heatInk(), fillOpacity: 0.5,
-  });
-  marker.tree = tree;
-  return marker;
-}
-
 // Builds the popup HTML from a full tree detail payload fetched on demand.
 function buildPopupHtml(tree) {
   const confidence = Math.max(0, Math.min(100, Number(tree.confidence) || 0));
-  const color = tree.color || RG.tokens().secondary;
+  const color = lighten(treeColor(tree)) || RG.tokens().secondary;
   const score = Number(tree.severity_score);
   const severity = tree.severity_label
     ? (score > 0 ? `${tree.severity_label} (${Math.round(score)}/100)` : tree.severity_label)
@@ -513,13 +537,13 @@ function buildPopupHtml(tree) {
   if (tree.latest_intervention) {
     const more = tree.intervention_count > 1 ? `, ${tree.intervention_count} actions in total` : '';
     note = `<div class="tp-note ok"><i class="bi bi-check-circle-fill"></i> ${esc(tree.latest_intervention)} (${esc(tree.latest_intervention_date)}${more})</div>`;
-  } else if (!tree.is_healthy) {
+  } else if (isDiseased(tree)) {
     note = '<div class="tp-note todo">No intervention logged yet</div>';
   }
 
   return `
     <div class="tp-head"><span class="tp-dot" style="--c:${esc(color)};"></span>${esc(tree.tree_id)}</div>
-    <div class="tp-disease">${esc(tree.disease)}</div>
+    <div class="tp-disease">${esc(diseaseList(tree).length ? diseaseList(tree).join(' + ') : tree.disease)}</div>${tree.is_multi ? '<div class="tp-note todo">More than one disease on this tree</div>' : ''}
     <div class="tp-meter" aria-hidden="true"><i style="width:${confidence}%;--c:${esc(color)};"></i></div>
     <dl class="tp-grid">${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')}</dl>
     ${note}
@@ -563,12 +587,14 @@ function diseaseDonut(trees, maxPx) {
   const count = trees.length;
   const groups = new Map();
   trees.forEach(t => {
-    let g = groups.get(t.disease);
+    // A tree with two diseases counts under its first one here; the map marks it separately.
+    const name = diseaseList(t)[0] || t.disease;
+    let g = groups.get(name);
     if (!g) {
       // Only a plain hex colour is allowed into the inline style below.
-      const raw = t.color || '';
-      g = { n: 0, healthy: !!t.is_healthy, color: /^#[0-9a-fA-F]{3,8}$/.test(raw) ? raw : RG.tokens().textMuted };
-      groups.set(t.disease, g);
+      const raw = treeColor(t) || '';
+      g = { n: 0, healthy: !isDiseased(t), color: HEX_RE.test(raw) ? lighten(raw) : RG.tokens().textMuted };
+      groups.set(name, g);
     }
     g.n += 1;
   });
@@ -588,12 +614,13 @@ function diseaseDonut(trees, maxPx) {
     return `${fill} ${from}% ${end}%, var(--card-bg) ${end}% ${to}%`;
   });
 
-  const diseased = trees.filter(t => !t.is_healthy).length;
+  const diseased = trees.filter(isDiseased).length;
+  const multi = trees.filter(t => t.is_multi).length;
   const { sizeClass, px } = clusterSizing(count, true, maxPx);
   return {
     px,
     html: `<div class="cluster-bubble cluster-ring cluster-donut ${sizeClass}" style="background:conic-gradient(${stops.join(', ')});"><span>${count}</span></div>`,
-    summary: `${count} tree${count === 1 ? '' : 's'}, ${diseased} diseased`,
+    summary: `${count} tree${count === 1 ? '' : 's'}, ${diseased} diseased${multi ? `, ${multi} with more than one disease` : ''}`,
   };
 }
 
@@ -774,17 +801,13 @@ document.addEventListener('DOMContentLoaded', () => {
     }).addTo(map);
   }
 
-  const colorBasemap = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-    attribution: '© OpenStreetMap contributors', maxZoom: MAX_MAP_ZOOM, maxNativeZoom: 19,
-  });
+  const colorBasemap = RG.baseTileLayer({ maxZoom: MAX_MAP_ZOOM });
   // Heatmap mode shows the same OpenStreetMap streets, muted by a CSS filter
   // (.rg-heat-tiles in style.css, a dark version in the dark theme) so the heat
   // colours stand out. It used CARTO tiles before; those now require an API
   // key and were showing an "API KEY REQUIRED" watermark across the map.
   // Same tile URLs as colorBasemap, so switching views reuses cached tiles.
-  const heatBasemap = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-    attribution: '© OpenStreetMap contributors', maxZoom: MAX_MAP_ZOOM, maxNativeZoom: 19, className: 'rg-heat-tiles',
-  });
+  const heatBasemap = RG.baseTileLayer({ maxZoom: MAX_MAP_ZOOM, className: 'rg-heat-tiles' });
   // Optional aerial photo behind the heatmap, like the field maps it is styled
   // after. Esri's imagery stops at zoom 18 in many rural areas, so zoom 19 is
   // stretched from 18 rather than showing "not available" tiles.
@@ -827,12 +850,12 @@ document.addEventListener('DOMContentLoaded', () => {
   // gradient. Healthy names come from the markers (is_healthy) plus the
   // options' data-healthy flag, which also covers a healthy class that has
   // no trees on this farm yet.
-  const healthyNames = new Set(markers.filter(t => t.is_healthy).map(t => t.disease));
+  const healthyNames = new Set(markers.filter(t => !isDiseased(t)).map(t => t.disease));
   if (filterSelect) {
     Array.from(filterSelect.options).forEach(o => { if (o.dataset.healthy) healthyNames.add(o.value); });
   }
   const diseaseOptions = filterSelect
-    ? Array.from(filterSelect.options).map(o => o.value).filter(v => v && !healthyNames.has(v))
+    ? Array.from(filterSelect.options).map(o => o.value).filter(v => v && v !== MULTI_FILTER && !healthyNames.has(v))
     : [];
 
   // ------------------------------------------------------------
@@ -932,7 +955,6 @@ document.addEventListener('DOMContentLoaded', () => {
 
   const regionPins = L.layerGroup();      // the region circles
   const treeDots = L.featureGroup();      // individual trees (the focused region, or all of a small farm)
-  const heatDots = L.featureGroup();      // one dot per tree in the heatmap view
   const outlines = L.layerGroup();        // every region's outline
   const outlineOf = new Map();
   regions.forEach(r => {
@@ -951,7 +973,6 @@ document.addEventListener('DOMContentLoaded', () => {
     if (e.layer && e.layer.tree) openTreePopup(map, e.layer.tree, e.layer.getLatLng(), popupInsets);
   };
   treeDots.on('click', onDotClick);
-  heatDots.on('click', onDotClick);
 
   function outlineStyle(region) {
     const t = RG.tokens();
@@ -978,7 +999,14 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   // Healthy dots go in first so diseased ones are drawn on top of them.
-  const healthyFirst = list => list.slice().sort((a, b) => (b.is_healthy === true) - (a.is_healthy === true));
+  const healthyFirst = list => list.slice().sort((a, b) => isDiseased(a) - isDiseased(b));
+
+  // Adds one tree's dot to a group; a tree with more than one disease gets its
+  // ring first so the dot sits on top of it (Markers view only).
+  function addTreeDot(group, build, tree) {
+    if (activeView === 'markers' && tree.is_multi) group.addLayer(buildMultiRing(tree));
+    group.addLayer(build(tree));
+  }
 
   // Past the last real tile level a region's trees are spread far apart, so
   // the dots grow a little with the zoom to stay easy to see and to click.
@@ -1020,7 +1048,7 @@ document.addEventListener('DOMContentLoaded', () => {
     lastSubset = subset;
 
     if (!regions.length) {
-      healthyFirst(subset).forEach(t => treeDots.addLayer(build(t)));
+      healthyFirst(subset).forEach(t => addTreeDot(treeDots, build, t));
       treeDots.addTo(map);
       scaleDots();
       return;
@@ -1030,7 +1058,7 @@ document.addEventListener('DOMContentLoaded', () => {
     outlines.addTo(map);
 
     if (focusedRegion) {
-      healthyFirst(focusedRegion.trees.filter(t => keep.has(t))).forEach(t => treeDots.addLayer(build(t)));
+      healthyFirst(focusedRegion.trees.filter(t => keep.has(t))).forEach(t => addTreeDot(treeDots, build, t));
       treeDots.addTo(map);
       scaleDots();
       return;
@@ -1092,7 +1120,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!regionBar) return;
     regionBar.hidden = !focusedRegion;
     if (!focusedRegion) return;
-    const diseased = focusedRegion.trees.filter(t => !t.is_healthy).length;
+    const diseased = focusedRegion.trees.filter(isDiseased).length;
     $('region-bar-name').textContent = focusedRegion.name;
     $('region-bar-meta').textContent = `${focusedRegion.trees.length} trees · ${diseased} diseased`;
     $('region-locator').innerHTML = farmLocatorSvg(focusedRegion);
@@ -1171,7 +1199,7 @@ document.addEventListener('DOMContentLoaded', () => {
   function currentSubset() {
     const q = (searchInput && searchInput.value ? searchInput.value : '').trim().toLowerCase();
     const d = filterSelect ? filterSelect.value : '';
-    return markers.filter(t => (!d || t.disease === d) && (!q || t.tree_id.toLowerCase().includes(q)));
+    return markers.filter(t => matchesDiseaseFilter(t, d) && (!q || t.tree_id.toLowerCase().includes(q)));
   }
 
   // Same search+filter logic as currentSubset(), further limited to
@@ -1181,7 +1209,7 @@ document.addEventListener('DOMContentLoaded', () => {
   // before it, and the legend rows can show both numbers while one is picked.
   let ivStatus = '';
   function interventionBase() {
-    return currentSubset().filter(t => !t.is_healthy);
+    return currentSubset().filter(isDiseased);
   }
   function interventionSubset() {
     const base = interventionBase();
@@ -1274,28 +1302,122 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   // ------------------------------------------------------------
-  // Heatmap view
+  // Heatmap view: one tile per tree, all diseases on one map
   // ------------------------------------------------------------
-  $('heat-ramp').style.background = severityGradientCss();
+  const tileGrid = FARM_MAP_DATA.tileGrid;
+  const heatLegend = $('heat-legend');
+  const riskSwitch = $('heat-risk');
+  let heatLayer = null;
+  let heatTiles = [];
 
-  const heatChipsBox = $('heat-chips');
-  const heatCounts = {};
-  diseaseOptions.forEach(d => { heatCounts[d] = markers.filter(t => t.disease === d).length; });
-  const heatChips = diseaseOptions.map(d => {
-    const chip = document.createElement('button');
-    chip.type = 'button';
-    chip.className = 'heat-chip';
-    chip.dataset.disease = d;
-    chip.disabled = heatCounts[d] === 0;
-    chip.setAttribute('aria-pressed', 'false');
-    chip.innerHTML = `${esc(d)} <span>${heatCounts[d]}</span>`;
-    chip.addEventListener('click', () => {
-      filterSelect.value = d;
-      drawHeatForCurrentDisease();
+  // How far (metres) a diseased tree's heat reaches. A placeholder from settings until the
+  // expert gives the real distance (FARM_HEAT_DISTANCE_M); there is no control for it on the page.
+  const heatDistanceM = Number(FARM_MAP_DATA.heatDistanceM) || 0;
+  const showAtRisk = () => !riskSwitch || riskSwitch.checked;
+  const heatNear = () => heatField(heatTiles, tileGrid, heatDistanceM, showAtRisk());
+
+  // Healthy classes make no sense on a disease heatmap, so they are left out of
+  // the filter list while it shows (and a healthy pick is cleared on the way in).
+  function syncFilterOptions(forHeatmap) {
+    if (!filterSelect) return;
+    Array.from(filterSelect.options).forEach(o => {
+      const healthy = !!o.dataset.healthy;
+      o.hidden = forHeatmap && healthy;
+      o.disabled = forHeatmap && healthy;
     });
-    heatChipsBox.appendChild(chip);
-    return chip;
+    if (forHeatmap && healthyNames.has(filterSelect.value)) filterSelect.value = '';
+  }
+
+  const neutralRgb = () => RG.toRgb(RG.tokens().textMuted);
+  const paintPalette = () => { if (heatLayer) heatLayer.setPalette(neutralRgb(), onDarkBasemap()); };
+
+  // One tile for every tree the server gave a (row, col): coloured when the tree is
+  // diseased and passes the disease filter, a faint neutral tile otherwise.
+  function buildHeatTiles() {
+    const f = filterSelect ? filterSelect.value : '';
+    const fallback = neutralRgb();
+    heatTiles = markers
+      .filter(t => Number.isFinite(t.tr) && Number.isFinite(t.tc))
+      .map(t => {
+        const on = isDiseased(t) && matchesDiseaseFilter(t, f);
+        const colors = diseaseColorList(t).map(c => lightRgb(c, HEAT_LIGHTEN) || fallback);
+        return { r: t.tr, c: t.tc, tree: t, on, multi: on && !!t.is_multi, colors: colors.length ? colors : [fallback] };
+      });
+  }
+
+  // Legend rows: one per disease with its tree count, plus "Multiple diseases".
+  // Like the Markers legend they double as the disease filter.
+  function buildHeatLegend() {
+    if (!heatLegend) return;
+    const counts = {};
+    let multi = 0;
+    markers.forEach(t => {
+      diseaseList(t).forEach(n => { counts[n] = (counts[n] || 0) + 1; });
+      if (t.is_multi) multi += 1;
+    });
+    const rows = diseaseOptions.map(d => {
+      const color = lighten((FARM_MAP_DATA.diseaseColors || {})[d], HEAT_LIGHTEN) || 'var(--text-faint)';
+      return `<li${counts[d] ? '' : ' class="is-empty"'}><button type="button" class="legend-row" data-disease="${esc(d)}" aria-pressed="false">
+        <span class="legend-dot" style="background:${esc(color)};"></span><span class="legend-name">${esc(d)}</span><span class="legend-count">${counts[d] || 0}</span></button></li>`;
+    });
+    rows.push(`<li${multi ? '' : ' class="is-empty"'}><button type="button" class="legend-row" data-disease="${MULTI_FILTER}" aria-pressed="false">
+      <span class="legend-multi-tile" aria-hidden="true"></span><span class="legend-name">Multiple diseases</span><span class="legend-count">${multi}</span></button></li>`);
+    // Healthy trees are drawn too (a quiet grey cell) but are not a filter, so this row is information only.
+    const healthy = markers.filter(t => !isDiseased(t)).length;
+    rows.push(`<li${healthy ? '' : ' class="is-empty"'}><div class="legend-row legend-row-static">
+      <span class="legend-healthy-tile" aria-hidden="true"></span><span class="legend-name">Healthy</span><span class="legend-count">${healthy}</span></div></li>`);
+    heatLegend.innerHTML = rows.join('');
+    heatLegend.querySelectorAll('button.legend-row').forEach(row => row.addEventListener('click', () => {
+      if (!filterSelect) return;
+      filterSelect.value = filterSelect.value === row.dataset.disease ? '' : row.dataset.disease;
+      filterSelect.dispatchEvent(new Event('change'));
+    }));
+  }
+
+  function syncHeatLegendPressed() {
+    const d = filterSelect ? filterSelect.value : '';
+    if (!heatLegend) return;
+    heatLegend.querySelectorAll('button.legend-row').forEach(row => row.setAttribute('aria-pressed', row.dataset.disease === d ? 'true' : 'false'));
+  }
+
+  function updateHeatStats() {
+    $('heat-stat-count').textContent = heatTiles.length;
+    $('heat-stat-diseased').textContent = heatTiles.filter(t => t.on).length;
+    $('heat-stat-multi').textContent = heatTiles.filter(t => t.multi).length;
+  }
+
+  function clearHeatLayer() {
+    if (heatLayer && map.hasLayer(heatLayer)) map.removeLayer(heatLayer);
+    heatLayer = null;
+    map.getContainer().classList.remove('rg-tile-hover');
+  }
+
+  function drawHeat() {
+    clearHeatLayer();
+    hideEmpty();
+    buildHeatTiles();
+    heatLayer = new TileHeatLayer(tileGrid);
+    const near = heatNear();                  // also sets each diseased tile's heat (.v)
+    heatLayer.setPalette(neutralRgb(), onDarkBasemap());
+    heatLayer.setTiles(heatTiles);
+    heatLayer.setNear(near);
+    heatLayer.addTo(map);
+    syncHeatLegendPressed();
+    updateHeatStats();
+
+    if (!heatTiles.length) {
+      showEmpty('No tiles to show', 'None of this farm\'s trees could be placed on the tile grid.');
+    } else if (!heatTiles.some(t => t.on)) {
+      const f = filterSelect ? filterSelect.value : '';
+      showEmpty(f ? 'No trees match' : 'No diseased trees', f ? 'Pick another disease or clear the filter.' : 'Every tree on this farm looks healthy.');
+    }
+  }
+
+  // Switching the at-risk cells on or off needs no rebuild of the tiles, only their neighbours.
+  if (riskSwitch) riskSwitch.addEventListener('change', () => {
+    if (heatLayer) heatLayer.setNear(heatNear());
   });
+  buildHeatLegend();
 
   // Streets / Satellite switch for the heatmap background.
   const baseButtons = Array.from(document.querySelectorAll('#panel-heatmap [data-base]'));
@@ -1308,122 +1430,21 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     syncBasemap();
     restyleBoundary();
+    paintPalette();
   }));
 
-  // Bump size comes from how densely this farm is planted: about four tree
-  // spacings, within a sensible range. The "Spread" slider scales it.
-  const baseSpreadM = Math.min(Math.max(4 * medianNearestNeighborMeters(markers), 10), 40);
-  const spreadInput = $('heat-spread');
-  const spreadMeters = () => baseSpreadM * (spreadInput ? Number(spreadInput.value) : 1);
-
-  let heatLayer = null;
-  let heatPoints = [];
-  let heatDisease = '';
-  let locateRing = null;
-
-  // One dot per tree; the ones with the mapped disease are bigger and added
-  // last so they sit on top.
-  function rebuildHeatDots() {
-    if (map.hasLayer(heatDots)) map.removeLayer(heatDots);
-    heatDots.clearLayers();
-    if (activeView !== 'heatmap' || !heatDisease) return;
-    const selectedLast = markers.slice().sort((a, b) => (a.disease === heatDisease) - (b.disease === heatDisease));
-    selectedLast.forEach(t => heatDots.addLayer(buildHeatDot(t, t.disease === heatDisease)));
-    heatDots.addTo(map);
-  }
-
-  function clearHeatLayer() {
-    if (heatLayer && map.hasLayer(heatLayer)) map.removeLayer(heatLayer);
-    heatLayer = null;
-    if (map.hasLayer(heatDots)) map.removeLayer(heatDots);
-    heatDots.clearLayers();
-    if (locateRing) { map.removeLayer(locateRing); locateRing = null; }
-  }
-
-  // Most-affected disease by tree count, so entering the heatmap lands on
-  // something worth looking at instead of an empty first dropdown entry.
-  function defaultHeatDisease() {
-    const withTrees = diseaseOptions.filter(d => heatCounts[d] > 0);
-    const pool = withTrees.length ? withTrees : diseaseOptions;
-    return pool.reduce((best, d) => (heatCounts[d] > (heatCounts[best] || 0) ? d : best), pool[0]);
-  }
-
-  function updateHeatSummary(points) {
-    const tiers = { mild: 0, moderate: 0, severe: 0 };
-    let sum = 0, peak = 0, worst = null;
-    points.forEach(p => {
-      tiers[severityTier(p.sev)] += 1;
-      sum += p.sev;
-      if (p.sev > peak) { peak = p.sev; worst = p; }
-    });
-    $('heat-stat-count').textContent = points.length;
-    $('heat-stat-mean').textContent = points.length ? Math.round(sum / points.length) : '–';
-    $('heat-stat-peak').textContent = points.length ? Math.round(peak) : '–';
-    ['mild', 'moderate', 'severe'].forEach(t => { $('heat-tier-' + t).textContent = tiers[t]; });
-
-    const bar = $('heat-tier-bar');
-    bar.innerHTML = '';
-    ['mild', 'moderate', 'severe'].forEach(t => {
-      if (!tiers[t]) return;
-      const seg = document.createElement('span');
-      seg.style.flex = String(tiers[t]);
-      seg.style.background = `var(--sev-${t})`;
-      bar.appendChild(seg);
-    });
-
-    $('heat-locate').disabled = !worst;
-    $('heat-worst').hidden = true;
-    return worst;
-  }
-
-  function drawHeatForCurrentDisease() {
-    clearHeatLayer();
-    hideEmpty();
-    if (!diseaseOptions.length) {
-      showEmpty('No disease classes to map', 'Add a disease class in the admin to see its heatmap.');
-      return;
-    }
-    let disease = filterSelect ? filterSelect.value : '';
-    if (!disease || !diseaseOptions.includes(disease)) {
-      disease = defaultHeatDisease();
-      if (filterSelect) filterSelect.value = disease;
-    }
-    heatDisease = disease;
-    heatChips.forEach(c => c.setAttribute('aria-pressed', c.dataset.disease === disease ? 'true' : 'false'));
-
-    heatPoints = markers
-      .filter(t => t.disease === disease)
-      .map(t => ({ id: t.tree_id, lat: t.lat, lng: t.lng, sev: Math.min(Math.max(Number(t.severity_score) || 0, 1), 100) }))
-      .sort((a, b) => a.sev - b.sev);   // least to most severe: the worst case is last
-    updateHeatSummary(heatPoints);
-
-    // The dots show even when this disease has no trees, so the farm is still clickable.
-    rebuildHeatDots();
-    if (!heatPoints.length) {
-      showEmpty(`No ${disease} trees on this farm`, 'Pick another disease to see its heat.');
-    }
-    heatLayer = new SeverityHeatLayer(heatPoints);
-    heatLayer.setSpread(spreadMeters());
-    if (boundaryPolygon && boundaryPolygon.length >= 3) heatLayer.setClip(boundaryPolygon);
-    heatLayer.addTo(map);
-  }
-
-  if (spreadInput) spreadInput.addEventListener('input', () => {
-    if (heatLayer) heatLayer.setSpread(spreadMeters());
+  // Click a tile: the same quick look as clicking a dot. The pointer turns into a
+  // hand over a tile that has a tree.
+  map.on('click', e => {
+    if (activeView !== 'heatmap' || !heatLayer) return;
+    const tile = heatLayer.tileAt(e.latlng);
+    if (!tile) return;
+    const box = tileCorners(tile.r, tile.c, tileGrid);
+    openTreePopup(map, tile.tree, [(box.south + box.north) / 2, (box.west + box.east) / 2], popupInsets);
   });
-
-  // Jump to the single most severe tree for the selected disease and ring it.
-  $('heat-locate').addEventListener('click', () => {
-    if (!heatPoints.length) return;
-    const worst = heatPoints[heatPoints.length - 1];
-    map.setView([worst.lat, worst.lng], Math.min(map.getMaxZoom() || 19, 19));
-    if (locateRing) map.removeLayer(locateRing);
-    locateRing = L.circleMarker([worst.lat, worst.lng], {
-      renderer: FARM_MAP_CANVAS, radius: 16, weight: 2.5, color: heatInk(), fill: false, interactive: false,
-    }).addTo(map);
-    const note = $('heat-worst');
-    note.innerHTML = `Worst case: <a href="/inventory/${encodeURIComponent(worst.id)}/">${esc(worst.id)}</a>, severity ${Math.round(worst.sev)}`;
-    note.hidden = false;
+  map.on('mousemove', e => {
+    if (activeView !== 'heatmap' || !heatLayer) return;
+    map.getContainer().classList.toggle('rg-tile-hover', !!heatLayer.tileAt(e.latlng));
   });
 
   // ------------------------------------------------------------
@@ -1436,6 +1457,7 @@ document.addEventListener('DOMContentLoaded', () => {
     hideEmpty();
     syncBasemap();
     restyleBoundary();
+    syncFilterOptions(false);
     if (allDiseasesOption) allDiseasesOption.hidden = false;
     if (searchInput) { searchInput.disabled = false; searchInput.placeholder = 'Search tree ID'; }
     showPanel('markers');
@@ -1445,14 +1467,15 @@ document.addEventListener('DOMContentLoaded', () => {
   function showHeatmap() {
     activeView = 'heatmap';
     map.closePopup();
-    // Heatmap mode draws its own dots, never the region circles.
+    // Heatmap mode draws tiles, never the region circles or dots.
     clearTreeLayers();
     syncBasemap();
     restyleBoundary();
-    if (allDiseasesOption) allDiseasesOption.hidden = true;
+    syncFilterOptions(true);
+    if (allDiseasesOption) allDiseasesOption.hidden = false;
     if (searchInput) { searchInput.disabled = true; searchInput.placeholder = 'Search (markers only)'; }
     showPanel('heatmap');
-    drawHeatForCurrentDisease();
+    drawHeat();
   }
 
   function showInterventions() {
@@ -1462,6 +1485,7 @@ document.addEventListener('DOMContentLoaded', () => {
     hideEmpty();
     syncBasemap();
     restyleBoundary();
+    syncFilterOptions(false);
     if (allDiseasesOption) allDiseasesOption.hidden = false;
     if (searchInput) { searchInput.disabled = false; searchInput.placeholder = 'Search tree ID'; }
     showPanel('interventions');
@@ -1473,7 +1497,7 @@ document.addEventListener('DOMContentLoaded', () => {
   if (interventionsBtn) interventionsBtn.addEventListener('click', showInterventions);
 
   if (filterSelect) filterSelect.addEventListener('change', () => {
-    if (activeView === 'heatmap') drawHeatForCurrentDisease();
+    if (activeView === 'heatmap') drawHeat();
     else if (activeView === 'interventions') applyInterventionFilters();
     else applyMarkerFilters();
   });
@@ -1497,7 +1521,7 @@ document.addEventListener('DOMContentLoaded', () => {
     focusedRegion = null;
     hoverRegion = null;
     syncRegionUi();
-    if (activeView === 'heatmap') { drawHeatForCurrentDisease(); restyleOutlines(); }
+    if (activeView === 'heatmap') { drawHeat(); restyleOutlines(); }
     else if (activeView === 'interventions') applyInterventionFilters({ zoomToMatch: false });
     else applyMarkerFilters({ zoomToMatch: false });
     fitFarm(true);
@@ -1510,16 +1534,17 @@ document.addEventListener('DOMContentLoaded', () => {
   // restyled. The heatmap tiles follow the theme through CSS alone.
   // ------------------------------------------------------------
   function restyleBoundary() {
-    if (boundaryLayer) boundaryLayer.setStyle(boundaryStyle());
+    if (!boundaryLayer) return;
+    boundaryLayer.setStyle(boundaryStyle());
+    // The border's own popup (farm name) swallows clicks inside the farm, so in
+    // the heatmap view it is switched off and a click reaches the tile under it.
+    // Canvas layers read this option at click time.
+    boundaryLayer.options.interactive = activeView !== 'heatmap';
   }
 
   RG.onThemeChange(() => {
-    severityStopsCache = null;
-    $('heat-ramp').style.background = severityGradientCss();
     if (activeView === 'heatmap') {
-      if (heatLayer) heatLayer.refreshColors();
-      rebuildHeatDots();
-      if (locateRing) locateRing.setStyle({ color: heatInk() });
+      paintPalette();
     } else if (activeView === 'interventions') {
       applyInterventionFilters({ zoomToMatch: false });
     } else {

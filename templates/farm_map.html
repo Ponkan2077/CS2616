@@ -47,7 +47,7 @@
   <div class="summary-item is-danger">
     <span class="summary-label">Diseased</span>
     <span class="summary-value">{{ diseased }}</span>
-    <span class="summary-sub">{{ diseased_pct }}% of trees</span>
+    <span class="summary-sub">{{ diseased_pct }}% of trees{% if multi_count %} · {{ multi_count }} with more than one disease{% endif %}</span>
   </div>
   <div class="summary-item">
     <span class="summary-label">Top disease</span>
@@ -131,6 +131,7 @@
         {% for d in disease_stats %}
         <option value="{{ d.name }}"{% if d.is_healthy %} data-healthy="1"{% endif %}>{{ d.name }}</option>
         {% endfor %}
+        <option value="__multi__">Multiple diseases</option>
       </select>
       <!-- Filled in by farm_map.js once it has split the farm into regions (hidden on a farm too small for regions). -->
       <select id="map-region-select" class="select-filter-rg" aria-label="Zoom to a region" hidden>
@@ -182,60 +183,51 @@
             </button>
           </li>
           {% endfor %}
+          <li{% if not multi_count %} class="is-empty"{% endif %}>
+            <button type="button" class="legend-row" data-disease="__multi__" aria-pressed="false">
+              <span class="legend-dot dot-multi" aria-hidden="true"></span>
+              <span class="legend-name">Multiple diseases</span>
+              <span class="legend-count">{{ multi_count }}</span>
+            </button>
+          </li>
         </ul>
         <div class="legend-boundary"><span class="legend-dot-farm"></span>Farm boundary</div>
-        <p class="map-panel-hint">Each circle is a region: the number is its trees, the ring is its disease mix. Click one to zoom in, then click a tree for a quick look.</p>
+        <p class="map-panel-hint">Each circle is a region: the number is its trees, the ring is its disease mix. Click one to zoom in, then click a tree for a quick look. A tree with more than one disease has a ring around its dot in the second disease's colour.</p>
       </div>
     </aside>
 
     <!-- Panel: heatmap view -->
     <aside id="panel-heatmap" class="map-panel" aria-label="Heatmap controls and legend" hidden>
       <button type="button" class="map-panel-head" aria-expanded="true">
-        <span>Severity heatmap</span><i class="bi bi-chevron-up" aria-hidden="true"></i>
+        <span>Disease heatmap</span><i class="bi bi-chevron-up" aria-hidden="true"></i>
       </button>
       <div class="map-panel-body">
-        <div id="heat-chips" class="heat-chips" role="group" aria-label="Disease to map"></div>
-
         <div class="view-toggle heat-basemap" role="group" aria-label="Map background">
           <button type="button" class="view-toggle-btn active" data-base="streets" aria-pressed="true">Streets</button>
           <button type="button" class="view-toggle-btn" data-base="satellite" aria-pressed="false">Satellite</button>
         </div>
 
-        <div class="heat-scale">
-          <div id="heat-ramp" class="heat-ramp" role="img" aria-label="Severity scale from 0 to 100"></div>
-          <div class="heat-tier-labels">
-            <span><b>Mild</b><small>0–33</small></span>
-            <span><b>Moderate</b><small>34–66</small></span>
-            <span><b>Severe</b><small>67–100</small></span>
-          </div>
-        </div>
-        <p class="heat-none"><i aria-hidden="true"></i>Green: no cases of this disease nearby</p>
-        <p class="map-panel-hint">Color shows the most severe tree nearby, not how many trees are affected. Every dot is a tree: click one for a quick look, then open its full information.</p>
-
         <dl class="heat-stats">
-          <div><dt>Trees</dt><dd id="heat-stat-count">0</dd></div>
-          <div><dt>Avg severity</dt><dd id="heat-stat-mean">0</dd></div>
-          <div><dt>Peak severity</dt><dd id="heat-stat-peak">0</dd></div>
+          <div><dt>Tiles</dt><dd id="heat-stat-count">0</dd></div>
+          <div><dt>Diseased</dt><dd id="heat-stat-diseased">0</dd></div>
+          <div><dt>Multiple</dt><dd id="heat-stat-multi">0</dd></div>
         </dl>
 
-        <div id="heat-tiers" class="heat-tiers" aria-label="Trees by severity tier">
-          <div class="heat-tier-bar" id="heat-tier-bar"></div>
-          <div class="heat-tier-key">
-            <span><i class="fill-mild"></i>Mild <b id="heat-tier-mild">0</b></span>
-            <span><i class="fill-moderate"></i>Moderate <b id="heat-tier-moderate">0</b></span>
-            <span><i class="fill-severe"></i>Severe <b id="heat-tier-severe">0</b></span>
-          </div>
+        <label class="heat-risk" for="heat-risk">
+          <span>Show at-risk tiles</span>
+          <input type="checkbox" id="heat-risk" class="heat-switch" role="switch" checked>
+        </label>
+
+        <div class="heat-scale">
+          <div class="heat-scale-caption">Sick trees nearby (within {{ heat_distance_m }} m)</div>
+          <div class="heat-scale-bar" role="img" aria-label="Colour depth from few to many sick trees nearby"></div>
+          <div class="heat-scale-ends"><span>Few</span><span>Many</span></div>
         </div>
 
-        <button type="button" id="heat-locate" class="btn btn-sm btn-primary w-100">
-          <i class="bi bi-crosshair"></i> Go to worst case
-        </button>
-        <div id="heat-worst" class="heat-worst" hidden></div>
+        <!-- Rows are built by farm_map.js: one per disease (its colour and tree count) plus "Multiple diseases". They filter the map. -->
+        <ul id="heat-legend" class="legend-list" aria-label="Diseases on the heatmap"></ul>
 
-        <label class="heat-spread" for="heat-spread">
-          <span>Spread</span>
-          <input type="range" id="heat-spread" min="0.5" max="2.5" step="0.1" value="1">
-        </label>
+        <p class="map-panel-hint">Each square is one tree's tile, about {{ tile_size_m|floatformat:"-1" }} m wide. The colour is the disease; the deeper it is, the more sick trees are nearby. A square split in two colours is a tree with more than one disease. Click a square for a quick look.</p>
       </div>
     </aside>
 
@@ -290,7 +282,9 @@
     farmId: '{{ map_farm.farm_id|escapejs }}',
     farmName: '{{ map_farm.name|escapejs }}',
     farmOwner: '{{ map_farm.owner_name|escapejs }}',
-    diseaseColors: {{ disease_colors_json|safe }}
+    diseaseColors: {{ disease_colors_json|safe }},
+    tileGrid: {{ tile_grid_json|safe }},
+    heatDistanceM: {{ heat_distance_m|default:0 }}
   };
 </script>
 {% load static %}

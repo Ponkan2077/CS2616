@@ -91,6 +91,26 @@
     }
   };
 
+  // The street-map layer every Leaflet map on the site uses. Which tile service
+  // it points at comes from the server's settings (farmmap/map_tiles.py), so
+  // changing provider never means editing a page script. Extra Leaflet options
+  // (className, maxZoom...) can be passed in and win over the defaults.
+  RG.baseTileLayer = function (extra) {
+    var cfg = {};
+    try {
+      var el = document.getElementById('rg-map-tiles');
+      cfg = el ? JSON.parse(el.textContent) : {};
+    } catch (_) { cfg = {}; }
+    var opts = {
+      attribution: cfg.attribution || '\u00a9 OpenStreetMap contributors',
+      maxNativeZoom: cfg.maxNativeZoom || 19,
+      // Without this the browser may send no Referer, which OpenStreetMap blocks.
+      referrerPolicy: cfg.referrerPolicy || 'strict-origin-when-cross-origin',
+    };
+    for (var k in (extra || {})) opts[k] = extra[k];
+    return L.tileLayer(cfg.url || 'https://tile.openstreetmap.org/{z}/{x}/{y}.png', opts);
+  };
+
   // Every colour the JS needs, by role. The values live in style.css and
   // change with the theme, so call tokens() again after a "themechange".
   var TOKENS = {

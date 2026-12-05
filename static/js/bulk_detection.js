@@ -383,7 +383,7 @@ document.getElementById("bulk-location-modal").addEventListener("shown.bs.modal"
 
   if (!bulkLocationMap) {
     bulkLocationMap = L.map("bulk-location-map").setView(start, 16);
-    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", { attribution: "© OpenStreetMap" }).addTo(bulkLocationMap);
+    RG.baseTileLayer().addTo(bulkLocationMap);
     bulkLocationMap.on("click", e => {
       if (bulkLocationMarker) bulkLocationMap.removeLayer(bulkLocationMarker);
       bulkLocationMarker = L.marker(e.latlng).addTo(bulkLocationMap);

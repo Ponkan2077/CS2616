@@ -637,7 +637,7 @@ body {
 }
 .map-panel-head i { color: var(--text-muted); transition: transform .15s; }
 .map-panel-head[aria-expanded="false"] i { transform: rotate(180deg); }
-.map-panel-head:focus-visible, .legend-row:focus-visible, .heat-chip:focus-visible {
+.map-panel-head:focus-visible, .legend-row:focus-visible {
   outline: 2px solid var(--primary-text); outline-offset: -2px;
 }
 .map-panel-body { padding: 0 14px 14px; }
@@ -662,49 +662,45 @@ body {
 .legend-boundary .legend-dot-farm { margin: 0; }
 
 /* Heatmap panel */
-.heat-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
-.heat-chip {
-  display: inline-flex; align-items: center; gap: 6px; padding: 4px 12px; min-height: 44px;
-  background: var(--card-bg-alt); border: 1px solid var(--border-strong); border-radius: 999px;
-  color: var(--text-main); font-size: 12px; font-weight: 600; cursor: pointer;
-}
-.heat-chip span { color: var(--text-muted); font-weight: 500; font-variant-numeric: tabular-nums; }
-.heat-chip:hover:not(:disabled):not([aria-pressed="true"]) { background: var(--hover); }
-.heat-chip[aria-pressed="true"] { background: var(--primary-tint); border-color: var(--primary); color: var(--primary-text); }
-.heat-chip[aria-pressed="true"] span { color: var(--primary-text); }
-.heat-chip:disabled { opacity: .4; cursor: not-allowed; }
-
-.heat-ramp {
-  position: relative; height: 12px; border-radius: 6px;
-  border: 1px solid var(--border-strong);
-}
-/* Tier boundaries on the ramp: Moderate starts at 34, Severe at 67. */
-.heat-ramp::before, .heat-ramp::after {
-  content: ""; position: absolute; top: -3px; bottom: -3px; width: 2px;
-  background: var(--card-bg);
-}
-.heat-ramp::before { left: 34%; }
-.heat-ramp::after  { left: 67%; }
-.heat-tier-labels { display: grid; grid-template-columns: 34fr 33fr 33fr; margin-top: 6px; }
-.heat-tier-labels span { display: flex; flex-direction: column; }
-.heat-tier-labels b { font-size: 12px; font-weight: 600; }
-.heat-tier-labels small { font-size: 12px; color: var(--text-muted); }
-
-.heat-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 14px 0; }
+.heat-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 8px 0 12px; }
 .heat-stats dt { font-size: 12px; font-weight: 500; color: var(--text-muted); }
 .heat-stats dd { margin: 0; font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.heat-risk { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 10px 0 0; min-height: 44px; color: var(--text-main); font-size: 14px; cursor: pointer; }
+/* A switch: a checkbox drawn as a pill. */
+.heat-switch {
+  appearance: none; -webkit-appearance: none; flex: none; position: relative; margin: 0;
+  width: 40px; height: 23px; border-radius: 12px; cursor: pointer;
+  background: var(--bar-track); border: 1px solid var(--border);
+  transition: background-color .15s ease;
+}
+.heat-switch::after {
+  content: ""; position: absolute; top: 2px; left: 2px; width: 17px; height: 17px; border-radius: 50%;
+  background: var(--text-muted); transition: transform .15s ease, background-color .15s ease;
+}
+.heat-switch:checked { background: var(--primary); border-color: var(--primary); }
+.heat-switch:checked::after { transform: translateX(17px); background: #fff; }
+.heat-switch:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+/* The scale under the switch: pale (few) to deep (many), like the key on a matrix heatmap. */
+.heat-scale { margin: 4px 0 12px; font-size: 12px; color: var(--text-muted); }
+.heat-scale-caption { margin-bottom: 5px; }
+.heat-scale-bar { height: 12px; border: 1px solid var(--border); background: linear-gradient(90deg, color-mix(in srgb, var(--text-muted) 14%, transparent), var(--text-main)); }
+.heat-scale-ends { display: flex; justify-content: space-between; margin-top: 3px; }
+.heat-risk + .heat-scale + .legend-list, .heat-scale + .legend-list { margin-top: 6px; }
 
-.heat-tiers { margin-bottom: 14px; }
-.heat-tier-bar { display: flex; gap: 2px; height: 8px; border-radius: 4px; overflow: hidden; background: var(--bar-track); }
-.heat-tier-bar span { display: block; min-width: 3px; }
-.heat-tier-key { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 7px; color: var(--text-muted); }
-.heat-tier-key i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 5px; }
-.heat-tier-key b { color: var(--text-main); font-variant-numeric: tabular-nums; }
+/* "Multiple diseases": a dot with a ring in the Markers legend, a split tile in the Heatmap legend. */
+.legend-dot.dot-multi { background: var(--text-muted); margin: 0 4px; box-shadow: 0 0 0 2px var(--card-bg), 0 0 0 4px var(--text-faint); }
+.legend-multi-tile, .legend-healthy-tile { flex: none; width: 12px; height: 12px; box-sizing: border-box; }
+/* A sample of two diseases split on the diagonal, like the cells on the map. */
+.legend-multi-tile { background: linear-gradient(135deg, #e8728a 50%, #b88f6a 50%); }
+.legend-healthy-tile { background: color-mix(in srgb, var(--text-muted) 24%, transparent); outline: 1px solid var(--border); }
+.legend-list li.is-empty .legend-name, .legend-list li.is-empty .legend-count { opacity: .55; }
+/* Pointer over a tile that has a tree */
+.leaflet-container.rg-tile-hover { cursor: pointer; }
 
-.heat-worst { margin-top: 8px; color: var(--text-muted); font-size: 12px; }
-.heat-worst a { color: var(--primary-text); }
-.heat-spread { display: flex; align-items: center; gap: 10px; margin: 14px 0 0; min-height: 44px; color: var(--text-muted); font-size: 12px; }
-.heat-spread input { flex: 1; min-height: 44px; accent-color: var(--primary); }
+/* Disease colours inside the map panels are shown in the same lighter shade as on the map. */
+.map-panel .legend-dot:not(.dot-multi):not(.dot-todo):not(.dot-treated),
+.map-panel .legend-preview b,
+.map-panel .legend-share i { background: color-mix(in srgb, var(--c, var(--text-faint)) 70%, #fff); }
 
 /* Interventions panel + shared progress bar */
 .iv-summary { margin: 0 0 8px; color: var(--text-muted); }
@@ -717,14 +713,12 @@ body {
 .legend-dot.dot-todo    { background: var(--danger-bar); }
 #panel-interventions .progress-track { margin-bottom: 10px; }
 
-/* Heatmap canvas (drawn by SeverityHeatLayer in farm_map.js) */
+/* Heatmap canvas (the tile grid, drawn by TileHeatLayer in farm_map.js) */
 .rg-heat-canvas { position: absolute; pointer-events: none; }
 
-/* Heatmap extras: background switch and the "no cases" note under the ramp */
+/* Heatmap extras: background switch */
 .heat-basemap { display: flex; width: 100%; margin: 0 0 14px; }
 .heat-basemap .view-toggle-btn { flex: 1; justify-content: center; }
-.heat-none { display: flex; align-items: center; gap: 8px; margin: 6px 0 0; color: var(--text-muted); font-size: 12px; }
-.heat-none i { flex: none; width: 10px; height: 10px; border-radius: 3px; background: var(--sev-none); }
 
 /* ============================================================
    FARM REGIONS — one circle per region of the farm (Markers and
