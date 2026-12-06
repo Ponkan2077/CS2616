@@ -6,7 +6,7 @@ from django.test import TestCase, override_settings
 from django.urls import reverse
 
 from .models import (
-    Farm, RubberTree, _clean_points, _expand_polygon, _convex_hull, get_min_gps_points,
+    Farm, RubberTree, _clean_points, _expand_polygon, _convex_hull, farms_for_user, get_min_gps_points,
 )
 from .views import _farm_map_bounds
 
@@ -318,42 +318,91 @@ class FarmMapPageGateTests(MapGateTestCase):
         self.assertContains(response, "summary-item")
 
 
-class AddFarmFormTests(MapGateTestCase):
-    """Add Farm asks for a name only (ID suggested, owner optional, no address)."""
+class RegisterFarmFormTests(MapGateTestCase):
+    """Register Farm (administrators only): the farmer's GPS coordinates and
+    account are required; the ID is suggested and the farmer's name optional."""
 
     def setUp(self):
         super().setUp()
-        self.client.login(username="owner", password="pw")
+        self.admin = User.objects.create_user("boss", password="pw", is_staff=True)
+        self.client.login(username="boss", password="pw")
 
-    def test_name_alone_creates_a_farm_with_a_suggested_id(self):
-        response = self.client.post(reverse("farm_create"), {"name": "North Block"})
-        self.assertRedirects(response, reverse("farm_list"))
-        farm = Farm.objects.get(owner=self.user, name="North Block")
+    def register(self, **overrides):
+        data = {"name": "North Block", "gps": "6.9214, 122.0790", "farmer": "owner"}
+        data.update(overrides)
+        return self.client.post(reverse("farm_create"), data)
+
+    def test_name_gps_and_farmer_create_a_farm_with_a_suggested_id(self):
+        response = self.register()
+        farm = Farm.objects.get(name="North Block")
+        self.assertRedirects(response, f"/farms/FARM-002/?pk={farm.pk}")
+        self.assertEqual(farm.owner, self.user)
         self.assertEqual(farm.farm_id, "FARM-002")
         self.assertEqual(farm.owner_name, "owner")  # falls back to the account name
+        self.assertEqual((farm.center_lat, farm.center_lng, farm.gps_registered), (6.9214, 122.079, True))
         self.assertEqual((farm.region, farm.province, farm.city_municipality, farm.barangay), ("", "", "", ""))
 
-    def test_missing_name_is_rejected(self):
-        self.client.post(reverse("farm_create"), {"farm_id": "X1"})
-        self.assertFalse(Farm.objects.filter(farm_id="X1").exists())
+    def test_missing_name_gps_or_farmer_is_rejected_and_says_why(self):
+        for field, text in (("name", "farm name"), ("gps", "GPS coordinates"), ("farmer", "username of the farmer")):
+            response = self.register(**{field: ""})
+            self.assertEqual(response.status_code, 200, field)
+            self.assertContains(response, text)
+        self.assertEqual(Farm.objects.count(), 1)
 
-    def test_typed_id_and_owner_are_kept(self):
-        self.client.post(reverse("farm_create"), {"name": "South", "farm_id": "S-9", "owner_name": "Juan"})
+    def test_the_form_keeps_what_was_typed_when_something_is_wrong(self):
+        response = self.register(gps="nonsense", name="Keep Me", size_ha="2.5")
+        self.assertContains(response, 'value="Keep Me"')
+        self.assertContains(response, 'value="2.5"')
+
+    def test_unknown_farmer_is_rejected(self):
+        response = self.register(farmer="nobody-here")
+        self.assertContains(response, "No account has the username")
+        self.assertEqual(Farm.objects.count(), 1)
+
+    def test_typed_id_and_name_are_kept(self):
+        self.register(name="South", farm_id="S-9", owner_name="Juan")
         farm = Farm.objects.get(farm_id="S-9")
         self.assertEqual(farm.owner_name, "Juan")
 
-    def test_suggested_id_skips_ids_already_taken(self):
-        Farm.objects.create(owner=self.user, farm_id="FARM-002", name="Taken", owner_name="o")
-        response = self.client.get(reverse("farm_list"))
-        self.assertEqual(response.context["suggested_farm_id"], "FARM-003")
+    def test_an_id_used_by_any_farm_is_refused_whatever_the_case(self):
+        other = User.objects.create_user("other", password="pw")
+        Farm.objects.create(owner=other, farm_id="Taken-1", name="Theirs", owner_name="o")
+        response = self.register(farm_id="taken-1")
+        self.assertContains(response, "already registered")
+        self.assertEqual(Farm.objects.count(), 2)
 
-    def test_form_has_no_address_fields_and_farm_list_shows_map_progress(self):
-        self.add_trees(_spread_points(2))
-        response = self.client.get(reverse("farm_list"))
+    def test_suggested_id_skips_ids_already_taken_by_anyone(self):
+        other = User.objects.create_user("other", password="pw")
+        Farm.objects.create(owner=other, farm_id="FARM-002", name="Taken", owner_name="o")
+        response = self.client.get(reverse("farm_create"))
+        self.assertEqual(response.context["form"]["farm_id"], "FARM-003")
+
+    def test_form_has_no_address_fields(self):
+        response = self.client.get(reverse("farm_create"))
         self.assertNotContains(response, "region-select")
         self.assertNotContains(response, "barangay-select")
+        self.assertContains(response, 'name="gps"')
+        self.assertContains(response, 'name="farmer"')
+
+    def test_farm_list_shows_map_progress(self):
+        self.add_trees(_spread_points(2))
+        response = self.client.get(reverse("farm_list"))
         self.assertContains(response, "2 of 5 GPS locations")
-        self.assertContains(response, "map shows once 5 GPS locations")
+
+    def test_a_farmer_cannot_register_a_farm(self):
+        self.client.logout()
+        self.client.login(username="owner", password="pw")
+        self.assertEqual(self.client.get(reverse("farm_create")).status_code, 403)
+        self.assertEqual(self.register(name="Sneaky").status_code, 403)
+        self.assertFalse(Farm.objects.filter(name="Sneaky").exists())
+
+    def test_the_registered_farm_is_the_farmers_to_use(self):
+        self.register(name="Theirs")
+        farm = Farm.objects.get(name="Theirs")
+        self.client.logout()
+        self.client.login(username="owner", password="pw")
+        self.assertIn(farm, farms_for_user(self.user))
+        self.assertContains(self.client.get(reverse("farm_list")), "Theirs")
 
 
 class SyncAndNotificationTests(TestCase):

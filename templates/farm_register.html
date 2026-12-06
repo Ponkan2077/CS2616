@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% block title %}Register Farm{% endblock %}
+{% block page_title %}Register Farm{% endblock %}
+
+{% block content %}
+{% if messages %}
+  {% for message in messages %}
+  <div class="alert {% if message.tags == 'error' %}alert-danger{% else %}alert-success{% endif %} py-2" role="status">{{ message }}</div>
+  {% endfor %}
+{% endif %}
+
+<div class="card-rg mb-3" style="max-width:640px;">
+  <div class="card-header-rg"><i class="bi bi-geo-alt-fill"></i> Register a farm for a farmer</div>
+  <div class="card-body-rg">
+    <p class="text-muted text-sm-rg mb-3">
+      The farmer gives you their farm's GPS coordinates. Enter them here and pick the farmer's account.
+      The farmer can then sign in and upload photos; a photo is added to the farm only when its GPS position is near the location you register.
+    </p>
+
+    {% if errors %}
+    <div class="alert alert-danger py-2" role="alert">
+      {% for e in errors %}<div><i class="bi bi-exclamation-circle-fill" aria-hidden="true"></i> {{ e }}</div>{% endfor %}
+    </div>
+    {% endif %}
+
+    <form method="POST" action="{% url 'farm_create' %}" novalidate>
+      {% csrf_token %}
+      <div class="auth-field">
+        <label for="farmer">Farmer's username</label>
+        <input type="text" name="farmer" id="farmer" class="form-control-rg" value="{{ form.farmer|default:'' }}" maxlength="150" autocomplete="off" autocapitalize="none" spellcheck="false" required aria-describedby="farmer-help"{% if errors %} aria-invalid="true"{% endif %}>
+        <div id="farmer-help" class="text-muted mt-1 text-sm-rg">The farmer signs up on the RubberGuard login page first and tells you their username. Look it up under <a href="{% url 'users_roles' %}">Users &amp; Roles</a>.</div>
+      </div>
+      <div class="auth-field">
+        <label for="gps">Farm GPS coordinates</label>
+        <input type="text" name="gps" id="gps" class="form-control-rg" value="{{ form.gps|default:'' }}" placeholder="e.g. 6.9214, 122.0790" maxlength="60" autocomplete="off" inputmode="text" spellcheck="false" required aria-describedby="gps-help">
+        <div id="gps-help" class="text-muted mt-1 text-sm-rg">Latitude, then longitude, in decimal degrees. The farmer can get them from Google Maps on their phone: press and hold on the farm, then send you the two numbers that appear.</div>
+      </div>
+      <div class="auth-field">
+        <label for="name">Farm name</label>
+        <input type="text" name="name" id="name" class="form-control-rg" value="{{ form.name|default:'' }}" placeholder="e.g. Dela Cruz Rubber Estate" maxlength="100" required>
+      </div>
+      <div class="auth-field">
+        <label for="size_ha">Estimated farm size in hectares <span class="text-muted">(optional)</span></label>
+        <input type="text" name="size_ha" id="size_ha" class="form-control-rg" value="{{ form.size_ha|default:'' }}" inputmode="decimal" placeholder="e.g. 2.5" maxlength="12" aria-describedby="size-help">
+        <div id="size-help" class="text-muted mt-1 text-sm-rg">A rough guess is fine. With a size, photos are accepted within a distance that fits the farm; without one, within {{ default_match_km }} km of the registered point.</div>
+      </div>
+      <div class="auth-field">
+        <label for="farm_id">Farm ID</label>
+        <input type="text" name="farm_id" id="farm_id" class="form-control-rg" value="{{ form.farm_id|default:'' }}" maxlength="{{ farm_id_max }}" aria-describedby="farm-id-help">
+        <div id="farm-id-help" class="text-muted mt-1 text-sm-rg">The next free ID is suggested. It labels this farm's trees and can't be used by another farm. Letters, numbers, spaces, dashes, dots or underscores, up to {{ farm_id_max }} characters.</div>
+      </div>
+      <div class="auth-field">
+        <label for="owner_name">Farmer's name as shown <span class="text-muted">(optional)</span></label>
+        <input type="text" name="owner_name" id="owner_name" class="form-control-rg" value="{{ form.owner_name|default:'' }}" placeholder="e.g. Juan Dela Cruz" maxlength="100" aria-describedby="owner-help">
+        <div id="owner-help" class="text-muted mt-1 text-sm-rg">Leave blank to use the account's name.</div>
+      </div>
+      <div class="d-flex gap-2 mt-3">
+        <button type="submit" class="btn btn-primary"><i class="bi bi-check-lg" aria-hidden="true"></i> Register farm</button>
+        <a href="{% url 'farm_list' %}" class="btn btn-outline-secondary">Cancel</a>
+      </div>
+    </form>
+  </div>
+</div>
+{% endblock %}

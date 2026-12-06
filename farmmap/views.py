@@ -8,7 +8,7 @@ from decimal import Decimal, InvalidOperation
 from django.conf import settings
 from django.core import signing
 from django.shortcuts import render, get_object_or_404, redirect
-from django.http import JsonResponse
+from django.http import Http404, JsonResponse
 from django.contrib.auth.decorators import login_required
 from django.contrib.admin.views.decorators import staff_member_required
 from django.contrib.auth import login
@@ -33,6 +33,7 @@ from .imaging import resize_for_storage, is_valid_image
 from . import ai_inference
 from . import storage_stats
 from . import direct_upload
+from .roles import is_admin, admin_required, role_label
 
 logger = logging.getLogger(__name__)
 
@@ -200,9 +201,15 @@ def _distance_km(lat1, lng1, lat2, lng2):
 
 
 def _distance_from_farm_km(farm, lat, lng):
-    # Distance from (lat, lng) to the average position of the farm's trees,
-    # or None when the farm doesn't have enough trees yet to judge (its first
-    # few trees are what define where the farm is). One cheap aggregate query.
+    # How far (lat, lng) is from where this farm is, or None when it can't be
+    # judged yet.
+    #  - A farm an administrator registered with GPS coordinates is judged from
+    #    its registered point, from the very first photo.
+    #  - An older farm without them is judged against the average position of its
+    #    trees, once it has enough (its first few trees are what define where the
+    #    farm is). One cheap aggregate query.
+    if farm.gps_registered:
+        return _distance_km(lat, lng, farm.center_lat, farm.center_lng)
     stats = farm.trees.aggregate(n=Count("id"), mean_lat=Avg("lat"), mean_lng=Avg("lng"))
     if (stats["n"] or 0) < settings.FARM_DISTANCE_CHECK_MIN_TREES:
         return None
@@ -210,17 +217,21 @@ def _distance_from_farm_km(farm, lat, lng):
 
 
 def _farm_distance_limit_km(farm):
-    # How far from the rest of a farm's trees a new photo's GPS position may be
-    # and still count as "this farm". Without a size estimate that is the
-    # general FARM_MAX_DISTANCE_KM. With one, it follows the farm's size: a
-    # circle of the same area has radius sqrt(area / pi), and the limit is
-    # FARM_SIZE_DISTANCE_FACTOR times that radius (an estimate can be well off,
-    # and farms are rarely round), never tighter than FARM_MIN_DISTANCE_KM and
-    # never looser than the general limit.
+    # How far from a farm a new photo's GPS position may be and still count as
+    # "this farm". Without a size estimate that is the general
+    # FARM_MAX_DISTANCE_KM (FARM_REGISTERED_MATCH_KM for a farm with registered
+    # GPS, which is judged from a known point and so can be stricter). With one,
+    # it follows the farm's size: a circle of the same area has radius
+    # sqrt(area / pi), and the limit is FARM_SIZE_DISTANCE_FACTOR times that
+    # radius (an estimate can be well off, and farms are rarely round), never
+    # tighter than FARM_MIN_DISTANCE_KM and never looser than the general limit.
     limit = settings.FARM_MAX_DISTANCE_KM
+    if farm.gps_registered:
+        limit = min(limit, settings.FARM_REGISTERED_MATCH_KM)
     if farm.size_ha:
         radius_km = math.sqrt(float(farm.size_ha) * 0.01 / math.pi)   # 1 ha = 0.01 km2
-        limit = min(limit, max(settings.FARM_MIN_DISTANCE_KM, radius_km * settings.FARM_SIZE_DISTANCE_FACTOR))
+        sized = max(settings.FARM_MIN_DISTANCE_KM, radius_km * settings.FARM_SIZE_DISTANCE_FACTOR)
+        limit = min(settings.FARM_MAX_DISTANCE_KM, sized)
     return limit
 
 
@@ -716,7 +727,7 @@ def _get_most_affected_farms(request, limit=8):
         top_name = max(sick, key=sick.get) if sick else ""
         top_class = lookup.get(top_name)
         ranked.append({
-            "label": f.name or f.farm_id, "farm_id": f.farm_id,
+            "label": f.name or f.farm_id, "farm_id": f.farm_id, "pk": f.pk,
             "diseased": diseased, "total": total,
             "diseased_pct": round(diseased / total * 100, 1) if total else 0,
             "disease_types": len(sick),
@@ -1050,91 +1061,142 @@ def farm_list(request):
     points_by_farm = {}
     for fid, lat, lng in RubberTree.objects.filter(farm_id__in=[f.pk for f in farms]).values_list("farm_id", "lat", "lng"):
         points_by_farm.setdefault(fid, []).append((lat, lng))
+    admin = is_admin(request.user)
     for farm in farms:
         farm.map_status = farm.get_map_status(points_by_farm.get(farm.pk, []))
+        # Administrators can open every farm, and older farms of different
+        # accounts can share an ID, so their links say which one by primary key.
+        farm.qs = f"?pk={farm.pk}" if admin else ""
 
     ctx = _base_context(request)
     ctx.update({
         "page": "farm_list", "farms": farms, "search_q": search_q,
-        "suggested_farm_id": _suggest_farm_id(request.user),
         "map_min_points": get_min_gps_points(),
     })
     return render(request, "farm_list.html", ctx)
 
 
-def _suggest_farm_id(user):
-    # Next free "FARM-NNN" for this user, pre-filled in the Add Farm form so
-    # nobody has to invent an ID. Also the fallback when the ID is left blank.
-    # IDs only need to be unique per owner (Farm.Meta.unique_together), but
-    # farms the account was added to as a farmer share its URLs and map picker,
-    # so those IDs count as taken too.
-    taken = set(farms_for_user(user).values_list("farm_id", flat=True))
-    n = len(taken) + 1
-    while f"FARM-{n:03d}" in taken:
+def _suggest_farm_id():
+    # Next free "FARM-NNN", pre-filled in the Register Farm form so nobody has to
+    # invent an ID. Counted across every farm, not one account's: administrators
+    # register farms for all farmers, and a farm's ID is in its page addresses
+    # and is the prefix of its tree IDs.
+    taken = {fid.lower() for fid in Farm.objects.values_list("farm_id", flat=True)}
+    n = Farm.objects.count() + 1
+    while f"farm-{n:03d}" in taken:
         n += 1
     return f"FARM-{n:03d}"
 
 
-@login_required
+_GPS_PART_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s*°?\s*([NSEWnsew])?")
+
+
+def _parse_gps(raw):
+    """Farm coordinates typed or pasted as "6.9214, 122.0790" (what Google Maps
+    copies), also with N/E/S/W letters. Returns (lat, lng, error text)."""
+    example = "Use decimal degrees, like 6.9214, 122.0790 (latitude first)."
+    text = (raw or "").strip()
+    if not text:
+        return None, None, "Enter the farm's GPS coordinates. " + example
+    parts = _GPS_PART_RE.findall(text.replace(";", ","))
+    leftovers = _GPS_PART_RE.sub("", text.replace(";", ","))
+    if len(parts) != 2 or re.search(r"[^\s,]", leftovers):
+        return None, None, "Couldn't read those coordinates. " + example
+    values = []
+    for number, hemisphere in parts:
+        value = float(number)
+        if hemisphere and hemisphere.upper() in "SW":
+            value = -abs(value)
+        values.append(value)
+    lat, lng = values
+    if not (math.isfinite(lat) and math.isfinite(lng)):
+        return None, None, "Couldn't read those coordinates. " + example
+    if not -90 <= lat <= 90:
+        hint = " Latitude comes first; did you swap them?" if -90 <= lng <= 90 else ""
+        return None, None, f"Latitude must be between -90 and 90.{hint}"
+    if not -180 <= lng <= 180:
+        return None, None, "Longitude must be between -180 and 180."
+    if lat == 0 and lng == 0:
+        return None, None, "0, 0 isn't a real farm location. Enter the coordinates the farmer gave you."
+    return round(lat, 6), round(lng, 6), ""
+
+
+def _find_active_user(username):
+    # The active account with this username: exact first, then ignoring case
+    # when that points to exactly one account. None when there is no such farmer.
+    username = (username or "").strip()
+    if not username:
+        return None
+    user = User.objects.filter(username=username, is_active=True).first()
+    if user is None:
+        matches = list(User.objects.filter(username__iexact=username, is_active=True)[:2])
+        user = matches[0] if len(matches) == 1 else None
+    return user
+
+
+def _farm_form_values(post):
+    return {k: post.get(k, "").strip() for k in ("name", "farm_id", "gps", "farmer", "owner_name", "size_ha")}
+
+
+@admin_required
 def farm_create(request):
-    # Handles the Add Farm form, creating a new farm owned by the logged-in user.
+    # Register Farm (administrators only). A farmer tells an administrator where
+    # their farm is; the administrator enters that GPS position here and picks
+    # the farmer's account, and the farmer can then start uploading photos. A
+    # photo is accepted only when its GPS position is near this registered point.
+    values = {"farm_id": _suggest_farm_id()}
+    errors = []
     if request.method == "POST":
-        name = request.POST.get("name", "").strip()
-        # Owner is optional; blank falls back to the account holder so lists,
-        # reports and the PDF never show an empty owner.
-        owner_name = (
-            request.POST.get("owner_name", "").strip()
-            or request.user.get_full_name().strip()
-            or request.user.get_username()
-        )[:100]
-        # Only the name is required. The ID is pre-filled in the form, and a
-        # blank one gets the next free FARM-NNN. No address is asked for: the
-        # farm's place on the map comes from the GPS of its photos.
-        farm_id = request.POST.get("farm_id", "").strip() or _suggest_farm_id(request.user)
-
+        values = _farm_form_values(request.POST)
+        name = values["name"]
+        farm_id = values["farm_id"] or _suggest_farm_id()
         if not name:
-            messages.error(request, "Please enter a farm name.")
-            return redirect("farm_list")
-
+            errors.append("Please enter a farm name.")
+        elif len(name) > 100:
+            errors.append("The farm name can be up to 100 characters.")
         # The farm ID is used in URLs and as the prefix of every tree ID.
         if not _is_valid_id(farm_id, FARM_ID_MAX_LENGTH):
-            messages.error(
-                request,
+            errors.append(
                 f"Farm ID can use letters, numbers, spaces, dashes, dots and underscores "
-                f"(up to {FARM_ID_MAX_LENGTH} characters). Please remove any slashes or other symbols.",
+                f"(up to {FARM_ID_MAX_LENGTH} characters). Please remove any slashes or other symbols."
             )
-            return redirect("farm_list")
-
-        if farms_for_user(request.user).filter(farm_id=farm_id).exists():
-            messages.error(request, f"You already have a farm with ID '{farm_id}'.")
-            return redirect("farm_list")
-
-        # Optional: the farmer's own estimate of the farm's size in hectares.
-        size_ha, size_error = _parse_size_ha(request.POST.get("size_ha"))
+        elif Farm.objects.filter(farm_id__iexact=farm_id).exists():
+            errors.append(f"A farm with ID '{farm_id}' is already registered. Use another ID.")
+        lat, lng, gps_error = _parse_gps(values["gps"])
+        if gps_error:
+            errors.append(gps_error)
+        farmer = _find_active_user(values["farmer"])
+        if not values["farmer"]:
+            errors.append("Enter the username of the farmer this farm belongs to.")
+        elif farmer is None:
+            errors.append(
+                f"No account has the username '{values['farmer']}'. The farmer needs to sign up "
+                "on the RubberGuard login page first, then tell you their username."
+            )
+        size_ha, size_error = _parse_size_ha(values["size_ha"])
         if size_error:
-            messages.error(request, size_error)
-            return redirect("farm_list")
+            errors.append(size_error)
+        if not errors:
+            owner_name = (values["owner_name"] or farmer.get_full_name().strip() or farmer.get_username())[:100]
+            farm = Farm.objects.create(
+                owner=farmer, farm_id=farm_id, name=name, owner_name=owner_name, size_ha=size_ha,
+                center_lat=lat, center_lng=lng, gps_registered=True,
+            )
+            messages.success(
+                request,
+                f"Farm '{farm.name}' registered for {farmer.username}. They can now sign in and upload "
+                f"photos taken at {lat}, {lng}. Add more farmers below if others work on this farm.",
+            )
+            return redirect(_farm_detail_url(request, farm))
+        values["farm_id"] = values["farm_id"] or farm_id
 
-        # No center/boundary here on purpose -- Farm.center_lat/center_lng
-        # just take their model defaults (a general Zamboanga City point) as
-        # a placeholder until this farm's first tree scan comes in, at which
-        # point get_center()/get_boundary_polygon() take over and compute
-        # the real thing from actual tree GPS data instead.
-        Farm.objects.create(
-            owner=request.user,
-            farm_id=farm_id,
-            name=name,
-            owner_name=owner_name,
-            size_ha=size_ha,
-        )
-        messages.success(
-            request,
-            f"Farm '{name}' added. Its map shows once {get_min_gps_points()} GPS locations "
-            f"have been captured. Scan trees or bulk-upload photos that have GPS.",
-        )
-        return redirect("farm_list")
-
-    return redirect("farm_list")
+    ctx = _base_context(request)
+    ctx.update({
+        "page": "farm_list", "form": values, "errors": errors,
+        "farm_id_max": FARM_ID_MAX_LENGTH,
+        "default_match_km": f"{settings.FARM_REGISTERED_MATCH_KM:g}",
+    })
+    return render(request, "farm_register.html", ctx)
 
 
 # Largest estimated farm size accepted (hectares). A typo such as an extra
@@ -1162,53 +1224,102 @@ def _parse_size_ha(raw):
     return value, ""
 
 
-def _owned_farm_or_403(request, farm_id):
-    # The farm, only if this account created it. Farmers added to a farm can
-    # use it but not change its details or its list of farmers.
-    farm = get_object_or_404(farms_for_user(request.user), farm_id=farm_id)
-    if farm.owner_id != request.user.id:
+def _get_farm(request, farm_id):
+    # The farm with this ID among the farms this account can open. Farm IDs are
+    # unique within one account but older farms of different accounts can share
+    # one, which only matters to administrators (they can open every farm), so
+    # their links carry ?pk= to say which.
+    qs = farms_for_user(request.user).filter(farm_id=farm_id)
+    pk = request.GET.get("pk", "")
+    if is_admin(request.user) and pk.isdigit():
+        qs = qs.filter(pk=int(pk))
+    farm = qs.order_by("pk").first()
+    if farm is None:
+        raise Http404("No farm matches the given query.")
+    return farm
+
+
+def _farm_detail_url(request, farm):
+    url = reverse("farm_detail", args=[farm.farm_id])
+    return f"{url}?pk={farm.pk}" if is_admin(request.user) else url
+
+
+def _manage_farm_or_403(request, farm_id, admin_only=False):
+    # The farm, only for an administrator or (unless admin_only) the farmer it
+    # was assigned to. Other farmers on the farm can use it but not change it.
+    farm = _get_farm(request, farm_id)
+    if not is_admin(request.user) and (admin_only or farm.owner_id != request.user.id):
         raise PermissionDenied
     return farm
 
 
 @login_required
 def farm_update(request, farm_id):
-    # Saves the farm's estimated size (the only detail that can be changed here).
-    farm = _owned_farm_or_403(request, farm_id)
+    # Saves farm details. An administrator can change the name, the registered
+    # GPS location and the size; the farmer the farm was assigned to can only
+    # change the estimated size.
+    farm = _manage_farm_or_403(request, farm_id)
     if request.method != "POST":
-        return redirect("farm_detail", farm_id=farm.farm_id)
-    size_ha, error = _parse_size_ha(request.POST.get("size_ha"))
-    if error:
-        messages.error(request, error)
+        return redirect(_farm_detail_url(request, farm))
+    admin = is_admin(request.user)
+    errors, notes, fields = [], [], []
+
+    if "size_ha" in request.POST:
+        size_ha, error = _parse_size_ha(request.POST.get("size_ha"))
+        if error:
+            errors.append(error)
+        elif size_ha != farm.size_ha:
+            farm.size_ha = size_ha
+            fields.append("size_ha")
+            notes.append(f"Farm size set to {size_ha} ha." if size_ha else "Farm size cleared.")
+    if admin and "name" in request.POST:
+        name = request.POST.get("name", "").strip()
+        if not name or len(name) > 100:
+            errors.append("The farm name is required, up to 100 characters.")
+        elif name != farm.name:
+            farm.name = name
+            fields.append("name")
+            notes.append("Farm name updated.")
+    if admin and request.POST.get("gps", "").strip():
+        lat, lng, error = _parse_gps(request.POST.get("gps"))
+        if error:
+            errors.append(error)
+        elif (lat, lng, True) != (farm.center_lat, farm.center_lng, farm.gps_registered):
+            farm.center_lat, farm.center_lng, farm.gps_registered = lat, lng, True
+            fields += ["center_lat", "center_lng", "gps_registered"]
+            notes.append(f"Registered location set to {lat}, {lng}.")
+
+    if errors:
+        for error in errors:
+            messages.error(request, error)
     else:
-        farm.size_ha = size_ha
-        farm.save(update_fields=["size_ha"])
-        messages.success(request, f"Farm size set to {size_ha} ha." if size_ha else "Farm size cleared.")
-    return redirect("farm_detail", farm_id=farm.farm_id)
+        if fields:
+            farm.save(update_fields=fields)
+        for note in notes or ["Nothing changed."]:
+            messages.success(request, note)
+    return redirect(_farm_detail_url(request, farm))
 
 
 @login_required
 def farm_member_add(request, farm_id):
     # Registers another farmer (an existing account) under this farm.
-    farm = _owned_farm_or_403(request, farm_id)
+    # Administrators only: they decide who works on which farm.
+    farm = _manage_farm_or_403(request, farm_id, admin_only=True)
     if request.method != "POST":
-        return redirect("farm_detail", farm_id=farm.farm_id)
+        return redirect(_farm_detail_url(request, farm))
     username = request.POST.get("username", "").strip()
     if not username:
         messages.error(request, "Enter the username of the farmer to add.")
-        return redirect("farm_detail", farm_id=farm.farm_id)
+        return redirect(_farm_detail_url(request, farm))
 
-    target = User.objects.filter(username=username, is_active=True).first()
-    if target is None:
-        matches = list(User.objects.filter(username__iexact=username, is_active=True)[:2])
-        target = matches[0] if len(matches) == 1 else None
+    target = _find_active_user(username)
     if target is None:
         messages.error(request, f"No account has the username '{username}'. The farmer needs to register first.")
     elif target.pk == farm.owner_id:
         messages.error(request, "That account already owns this farm.")
     elif FarmMember.objects.filter(farm=farm, user=target).exists():
         messages.error(request, f"{target.username} is already registered under this farm.")
-    elif farms_for_user(target).filter(farm_id=farm.farm_id).exclude(pk=farm.pk).exists():
+    elif Farm.objects.filter(Q(owner=target) | Q(members__user=target), farm_id=farm.farm_id).exclude(pk=farm.pk).exists():
         # Farm IDs are only unique per owner; two different farms with the same
         # ID in one account would share page addresses and the map picker.
         messages.error(
@@ -1219,31 +1330,32 @@ def farm_member_add(request, farm_id):
     else:
         FarmMember.objects.create(farm=farm, user=target)
         messages.success(request, f"{target.username} was added to {farm.name}.")
-    return redirect("farm_detail", farm_id=farm.farm_id)
+    return redirect(_farm_detail_url(request, farm))
 
 
 @login_required
 def farm_member_remove(request, farm_id, member_pk):
-    # The owner can remove any farmer; a farmer can remove themselves.
-    farm = get_object_or_404(farms_for_user(request.user), farm_id=farm_id)
+    # An administrator can remove any farmer; a farmer can remove themselves.
+    farm = _get_farm(request, farm_id)
     if request.method != "POST":
-        return redirect("farm_detail", farm_id=farm.farm_id)
+        return redirect(_farm_detail_url(request, farm))
     member = get_object_or_404(FarmMember, pk=member_pk, farm=farm)
-    if farm.owner_id != request.user.id and member.user_id != request.user.id:
+    if not is_admin(request.user) and member.user_id != request.user.id:
         raise PermissionDenied
     name = member.user.username
     member.delete()
-    if member.user_id == request.user.id and farm.owner_id != request.user.id:
+    if member.user_id == request.user.id and not is_admin(request.user) and farm.owner_id != request.user.id:
         messages.success(request, f"You left {farm.name}.")
         return redirect("farm_list")
     messages.success(request, f"{name} was removed from {farm.name}.")
-    return redirect("farm_detail", farm_id=farm.farm_id)
+    return redirect(_farm_detail_url(request, farm))
 
 
 @login_required
 def farm_detail(request, farm_id):
-    # Displays details, stats, and trees for a single farm owned by the user.
-    farm = get_object_or_404(farms_for_user(request.user), farm_id=farm_id)
+    # Displays details, stats, and trees for a single farm the user can open.
+    farm = _get_farm(request, farm_id)
+    admin = is_admin(request.user)
     total, counts, pcts, diseased = farm.get_stats()
     disease_stats = _get_full_disease_stats(request, farm)
     trees_qs = farm.trees.all().order_by("tree_id")
@@ -1259,6 +1371,11 @@ def farm_detail(request, farm_id):
         "diseased_pct": round(diseased / total * 100, 1) if total else 0,
         "disease_stats": disease_stats,
         "is_owner": farm.owner_id == request.user.id,
+        # Who may change what: administrators everything; the farmer the farm was
+        # assigned to only its size.
+        "can_edit_size": admin or farm.owner_id == request.user.id,
+        "can_manage": admin,
+        "qs": f"?pk={farm.pk}" if admin else "",
         "members": farm.members.select_related("user"),
     })
     return render(request, "farm_detail.html", ctx)
@@ -1797,14 +1914,21 @@ def save_detection(request):
     except (Farm.DoesNotExist, ValueError, TypeError):
         return fail("This scan has no valid farm attached and can't be saved.")
 
-    # A fix far from every other tree on the farm is almost always a bad
-    # reading (a cell-tower position, a stale fix from another place) or the
-    # wrong farm picked, and one such tree stretches the farm's boundary and
-    # map bounds for everybody. Only checked once the farm has enough trees to
-    # know where it is (FARM_DISTANCE_CHECK_MIN_TREES).
+    # A fix far from the farm is almost always a bad reading (a cell-tower
+    # position, a stale fix from another place) or the wrong farm picked, and one
+    # such tree stretches the farm's boundary and map bounds for everybody. A farm
+    # with registered GPS is checked against that point from the first photo; an
+    # older one only once it has enough trees to know where it is
+    # (FARM_DISTANCE_CHECK_MIN_TREES).
     far_km = _distance_from_farm_km(farm, tree_lat, tree_lng)
     if far_km is not None and far_km > _farm_distance_limit_km(farm):
         far_text = f"{round(far_km)} km" if far_km >= 2 else f"{round(far_km * 1000)} m"
+        if farm.gps_registered:
+            return fail(
+                f"This photo's GPS position is about {far_text} from {farm.name}'s registered location, "
+                "so it was not added to the farm. Check that this is the right farm, or retake the "
+                "photo outdoors on the farm."
+            )
         return fail(
             f"This location is about {far_text} from the rest of this farm's trees, which usually "
             "means a bad GPS fix or the wrong farm. Check the farm, or retake the photo outdoors."
@@ -2532,6 +2656,67 @@ def csrf_failure(request, reason=""):
     # user back to a fresh login form with a friendly explanation.
     messages.error(request, "Your session expired or the connection dropped. Please log in again.")
     return redirect("login")
+
+
+@admin_required
+def users_roles(request):
+    # Every account and its role. Administrators use it to look up a farmer's
+    # username before registering their farm, and a superuser can promote a
+    # farmer to administrator (or back) here.
+    q = request.GET.get("q", "").strip()
+    users = User.objects.annotate(
+        owned_farms=Count("farms", distinct=True),
+        joined_farms=Count("farm_memberships", distinct=True),
+    ).order_by("username")
+    if q:
+        users = users.filter(
+            Q(username__icontains=q) | Q(first_name__icontains=q)
+            | Q(last_name__icontains=q) | Q(email__icontains=q)
+        )
+    page = Paginator(users, 25).get_page(request.GET.get("page", 1))
+    for u in page:
+        u.role_name = role_label(u)
+        u.is_admin_role = is_admin(u)
+        u.farm_count = u.owned_farms + u.joined_farms
+    ctx = _base_context(request, _get_farm_or_none(request))
+    ctx.update({
+        "page": "users_roles",
+        "accounts": page,
+        "search_q": q,
+        "can_change_roles": request.user.is_superuser,
+        "admin_count": User.objects.filter(is_active=True).filter(Q(is_staff=True) | Q(is_superuser=True)).count(),
+    })
+    return render(request, "users_roles.html", ctx)
+
+
+@admin_required
+def user_set_role(request, user_id):
+    # Promote a farmer to administrator or make an administrator a farmer again.
+    # Only a superuser may do this: an administrator can open every farm and
+    # register new ones, so who gets the role is not for any administrator to
+    # hand out. Nobody can change their own role (so the last administrator can't
+    # lock everyone out), and a superuser is always an administrator.
+    if request.method != "POST":
+        return redirect("users_roles")
+    if not request.user.is_superuser:
+        raise PermissionDenied
+    target = get_object_or_404(User, pk=user_id)
+    role = request.POST.get("role", "")
+    if target.pk == request.user.pk:
+        messages.error(request, "You can't change your own role.")
+    elif target.is_superuser:
+        messages.error(request, f"{target.username} is a superuser and is always an administrator.")
+    elif role == "admin":
+        target.is_staff = True
+        target.save(update_fields=["is_staff"])
+        messages.success(request, f"{target.username} is now an administrator.")
+    elif role == "farmer":
+        target.is_staff = False
+        target.save(update_fields=["is_staff"])
+        messages.success(request, f"{target.username} is now a farmer.")
+    else:
+        messages.error(request, "Choose a role: administrator or farmer.")
+    return redirect("users_roles")
 
 
 @staff_member_required

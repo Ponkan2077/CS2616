@@ -68,6 +68,7 @@ TEMPLATES = [
                 'django.contrib.messages.context_processors.messages',
                 'farmmap.context_processors.static_version',
                 'farmmap.context_processors.map_tiles',
+                'farmmap.context_processors.roles',
             ],
         },
     },
@@ -186,6 +187,13 @@ FARM_DISTANCE_CHECK_MIN_TREES = 10
 # metres away. Never below FARM_MIN_DISTANCE_KM (size estimates are rough).
 FARM_SIZE_DISTANCE_FACTOR = 3
 FARM_MIN_DISTANCE_KM = 0.5
+
+# A farm an administrator registered with GPS coordinates: how far from that
+# point (km) a photo's GPS may be and still count as taken on the farm, when
+# the farm has no size entered. With a size, the size-based limit above applies
+# (never below FARM_MIN_DISTANCE_KM). Unlike farms without registered GPS, this
+# is checked from the very first photo.
+FARM_REGISTERED_MATCH_KM = 1.0
 
 # Farm map tiles: each tree gets its own square tile on the heatmap. The edge
 # is kept between 2.6 m and 3 m (see farmmap/tiles.py).

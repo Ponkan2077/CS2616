@@ -10,6 +10,8 @@ from django.core.cache import cache
 from django.db.models.signals import post_save, post_delete
 from django.dispatch import receiver
 
+from .roles import is_admin
+
 
 _METERS_PER_DEG_LAT = 111320.0
 
@@ -134,14 +136,21 @@ class Farm(models.Model):
     # Free-text detail below barangay level (sitio/purok, landmark, etc.)
     # -- the PSGC hierarchy above doesn't go any finer than barangay.
     location = models.CharField(max_length=200, blank=True)
-    # These two are NOT user-editable and no longer represent "the" farm
-    # center once real trees exist -- get_center() below computes the live
-    # centroid of scanned trees instead. They only matter as a placeholder
-    # anchor point for the brief window between farm creation and its first
-    # tree scan (e.g. so a map has somewhere to sit before there's any real
-    # data), and default to a general Zamboanga City point for that reason.
+    # The farm's registered location. An administrator enters it when they
+    # register the farm, from the GPS coordinates the farmer gave them, and
+    # gps_registered is then True: photos are accepted only when their GPS
+    # position is near this point (views._distance_from_farm_km). Farms made
+    # before that keep gps_registered False and these two hold only the default
+    # Zamboanga City point, as a placeholder until the first tree scan; their
+    # photos are judged against where the farm's existing trees are instead.
+    # Once real trees exist, get_center() computes the live centroid of the
+    # scanned trees for the map.
     center_lat = models.FloatField(default=6.9214)
     center_lng = models.FloatField(default=122.0790)
+    gps_registered = models.BooleanField(
+        default=False,
+        help_text="True when an administrator entered this farm's GPS coordinates (center_lat, center_lng).",
+    )
     # Same story -- only used for the pre-first-scan fallback square in
     # get_boundary_polygon() below, never shown to or set by the user.
     boundary_radius_m = models.PositiveIntegerField(default=300)
@@ -313,8 +322,10 @@ class FarmMember(models.Model):
 
 def farm_pks_for_user(user):
     """Primary keys of every farm this account can work with: the ones it owns
-    plus the ones it was added to as a farmer. A subquery, for `farm__in=` and
-    `tree__farm__in=` filters."""
+    plus the ones it was added to as a farmer. Administrators can work with every
+    farm. A subquery, for `farm__in=` and `tree__farm__in=` filters."""
+    if is_admin(user):
+        return Farm.objects.values("pk")
     return Farm.objects.filter(Q(owner=user) | Q(members__user=user)).values("pk")
 
 

@@ -29,21 +29,24 @@ retrained model needs no website change as long as the class names match the
 
 | Revision | Status |
 |---|---|
-| Show which farm has the most detected diseases | Done. A ranking card on the dashboard (`_get_most_affected_farms`). It counts trunk diseases only, which is how the dashboard, farm page and reports already count. The map also counts root diseases, so a farm's number on the dashboard can be lower than the map's total. |
+| Show which farm has the most detected diseases | Done. A ranking card on the dashboard (`_get_most_affected_farms`). Administrators see every farm in it; a farmer sees only their own. It counts trunk diseases only, which is how the dashboard, farm page and reports already count. The map also counts root diseases, so a farm's number on the dashboard can be lower than the map's total. |
 
 ## Farm mapping
 
 | Revision | Status |
 |---|---|
-| Farmers estimate and enter their farm size | Done (`Farm.size_ha`, entered in hectares; only the owner can change it). |
-| Extract GPS from uploaded images and plot trees if the position matches the farm | Partly. Reading GPS from a photo's EXIF data already existed (`static/js/gps_exif.js`) and trees are plotted from it. The "does it match this farm" limit now follows the farm size (`_farm_distance_limit_km`). The match is made against where the farm's existing trees are, and only once the farm has `FARM_DISTANCE_CHECK_MIN_TREES` trees; it is not yet checked against the farm's registered centre (`Farm.center_lat`, `center_lng`). |
+| Farmers estimate and enter their farm size | Done (`Farm.size_ha`, in hectares). The administrator enters it when registering the farm, from what the farmer says; the farmer the farm is assigned to can change it later. |
+| Extract GPS from uploaded images and plot trees if the position matches the farm | Done. Reading GPS from a photo's EXIF data already existed (`static/js/gps_exif.js`). The farmer gives their farm's GPS coordinates to an administrator, who registers them (see User management). From the first photo, a photo is added to the farm only when its GPS position is near that registered point: within the distance that fits the farm's size (never under 0.5 km), or `FARM_REGISTERED_MATCH_KM` (1 km) when no size is entered. Farms made before this have no registered point and are still judged by where their existing trees are. |
 
 ## User management
 
 | Revision | Status |
 |---|---|
-| ARM user profiles | Not done. "ARM" is not defined anywhere in the code or the revision notes; needs a short description of what the profile should hold. |
-| Several farmers registered under one farm | Done (`FarmMember`). The owner adds and removes farmers; members can scan and view, but cannot change the farm's size, details or member list. Needs `python manage.py migrate` (migration 0015). |
+| ARM user profiles (read as admin role management) | Done. Two roles: **administrator** (a staff or superuser account) and **farmer** (everyone who signs up). Administrators have a Users & Roles page, can open every farm, and register farms. A superuser can promote a farmer to administrator or back; nobody can change their own role. `farmmap/roles.py` holds the rules. If ARM meant something else, tell me. |
+| Farmers give an administrator their farm's GPS; the administrator creates the farm for them; they then upload photos | Done. Farmers can no longer create farms. An administrator opens Register Farm, enters the farm's GPS coordinates (pasted as "6.9214, 122.0790"), picks the farmer's account, and optionally the size. The farmer sees the farm straight away. |
+| Several farmers registered under one farm | Done (`FarmMember`). Only administrators add or remove farmers; a farmer can leave a farm. Members can scan and view, but cannot change the farm's details. The farmer the farm was assigned to can still set its estimated size. |
+
+Needs `python manage.py migrate` (migrations 0015 and 0016). To make the first administrator, run `python manage.py createsuperuser`; that account can then promote others on the Users & Roles page.
 
 ## Mapping infrastructure
 

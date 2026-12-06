@@ -57,7 +57,11 @@ class TreeIdTests(Base):
             self.assertEqual(self.save(tree_id=ok, lat=str(6.9 + len(ok) / 1000)).status_code, 200, ok)
 
     def test_bad_farm_id_rejected_when_creating_farm(self):
-        self.client.post("/farms/create/", dict(farm_id="A/B", name="n", owner_name="o"))
+        User.objects.create_user("boss", password="pw-Strong-123", is_staff=True)
+        self.client.login(username="boss", password="pw-Strong-123")
+        r = self.client.post("/farms/create/", dict(
+            farm_id="A/B", name="n", gps="6.9, 122.0", farmer="a"))
+        self.assertEqual(r.status_code, 200)
         self.assertFalse(Farm.objects.filter(farm_id="A/B").exists())
 
     def test_legacy_tree_with_slash_does_not_break_notification_bell(self):

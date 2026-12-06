@@ -172,6 +172,7 @@ class Base(TestCase):
         self.alice = User.objects.create_user("alice", password=PW)
         self.bob = User.objects.create_user("bob", password=PW)
         self.carol = User.objects.create_user("carol", password=PW)
+        self.boss = User.objects.create_user("boss", password=PW, is_staff=True)   # an administrator
         self.today = datetime.date.today()
         self.farm = Farm.objects.create(owner=self.alice, farm_id="F1", name="Alice Farm", owner_name="Alice")
         self._n = 0
@@ -291,11 +292,24 @@ class FarmMemberAccessTests(Base):
         self.assertNotIn("/update/", html)
         self.assertIn("Leave farm", html)
 
-    def test_owner_page_shows_the_forms(self):
+    def test_owner_page_shows_only_the_size_form(self):
         self.login("alice")
         html = self.client.get("/farms/F1/").content.decode()
+        self.assertIn("/update/", html)
+        self.assertNotIn("/farmers/add/", html)
+        self.assertNotIn('name="gps"', html)
+
+    def test_admin_page_shows_every_form(self):
+        self.login("boss")
+        html = self.client.get(f"/farms/F1/?pk={self.farm.pk}").content.decode()
         self.assertIn("/farmers/add/", html)
         self.assertIn("/update/", html)
+        self.assertIn('name="gps"', html)
+
+    def test_the_assigned_farmer_cannot_add_farmers(self):
+        self.login("alice")
+        self.assertEqual(self.client.post("/farms/F1/farmers/add/", {"username": "carol"}).status_code, 403)
+        self.assertFalse(FarmMember.objects.filter(user=self.carol).exists())
 
     def test_a_stranger_cannot_use_the_owner_urls(self):
         self.login("carol")
@@ -314,35 +328,35 @@ class FarmMemberManagementTests(Base):
     def add(self, username):
         return self.client.post("/farms/F1/farmers/add/", {"username": username})
 
-    def test_owner_adds_a_farmer(self):
-        self.login("alice")
+    def test_admin_adds_a_farmer(self):
+        self.login("boss")
         r = self.add("bob")
-        self.assertRedirects(r, "/farms/F1/")
+        self.assertRedirects(r, f"/farms/F1/?pk={self.farm.pk}")
         self.assertTrue(FarmMember.objects.filter(farm=self.farm, user=self.bob).exists())
 
     def test_username_match_ignores_case_when_unambiguous(self):
-        self.login("alice")
+        self.login("boss")
         self.add("BOB")
         self.assertTrue(FarmMember.objects.filter(farm=self.farm, user=self.bob).exists())
 
     def test_unknown_username_adds_nobody(self):
-        self.login("alice")
+        self.login("boss")
         r = self.add("nobody-here")
         self.assertFalse(FarmMember.objects.exists())
         self.assertContains(self.client.get(r["Location"]), "No account has the username")
 
     def test_blank_username_adds_nobody(self):
-        self.login("alice")
+        self.login("boss")
         self.add("   ")
         self.assertFalse(FarmMember.objects.exists())
 
     def test_adding_the_owner_is_refused(self):
-        self.login("alice")
+        self.login("boss")
         self.add("alice")
         self.assertFalse(FarmMember.objects.exists())
 
     def test_adding_twice_does_not_duplicate(self):
-        self.login("alice")
+        self.login("boss")
         self.add("bob")
         self.add("bob")
         self.assertEqual(FarmMember.objects.filter(farm=self.farm, user=self.bob).count(), 1)
@@ -350,24 +364,24 @@ class FarmMemberManagementTests(Base):
     def test_inactive_account_cannot_be_added(self):
         self.bob.is_active = False
         self.bob.save()
-        self.login("alice")
+        self.login("boss")
         self.add("bob")
         self.assertFalse(FarmMember.objects.exists())
 
     def test_same_farm_id_in_the_other_account_blocks_the_add(self):
         Farm.objects.create(owner=self.bob, farm_id="F1", name="Bob's own", owner_name="Bob")
-        self.login("alice")
+        self.login("boss")
         self.add("bob")
         self.assertFalse(FarmMember.objects.exists())
 
     def test_get_does_not_change_anything(self):
-        self.login("alice")
+        self.login("boss")
         self.assertEqual(self.client.get("/farms/F1/farmers/add/").status_code, 302)
         self.assertFalse(FarmMember.objects.exists())
 
-    def test_owner_removes_a_farmer(self):
+    def test_admin_removes_a_farmer(self):
         m = FarmMember.objects.create(farm=self.farm, user=self.bob)
-        self.login("alice")
+        self.login("boss")
         self.client.post(f"/farms/F1/farmers/{m.pk}/remove/")
         self.assertFalse(FarmMember.objects.filter(pk=m.pk).exists())
 
@@ -395,14 +409,20 @@ class FarmMemberManagementTests(Base):
     def test_remove_ignores_a_member_row_of_another_farm(self):
         other_farm = Farm.objects.create(owner=self.alice, farm_id="F2", name="Second", owner_name="Alice")
         m = FarmMember.objects.create(farm=other_farm, user=self.bob)
-        self.login("alice")
+        self.login("boss")
         self.assertEqual(self.client.post(f"/farms/F1/farmers/{m.pk}/remove/").status_code, 404)
         self.assertTrue(FarmMember.objects.filter(pk=m.pk).exists())
 
     def test_remove_needs_post(self):
         m = FarmMember.objects.create(farm=self.farm, user=self.bob)
-        self.login("alice")
+        self.login("boss")
         self.client.get(f"/farms/F1/farmers/{m.pk}/remove/")
+        self.assertTrue(FarmMember.objects.filter(pk=m.pk).exists())
+
+    def test_the_assigned_farmer_cannot_remove_a_farmer(self):
+        m = FarmMember.objects.create(farm=self.farm, user=self.bob)
+        self.login("alice")
+        self.assertEqual(self.client.post(f"/farms/F1/farmers/{m.pk}/remove/").status_code, 403)
         self.assertTrue(FarmMember.objects.filter(pk=m.pk).exists())
 
     def test_deleting_a_user_or_farm_clears_the_membership(self):
@@ -480,18 +500,20 @@ class FarmSizeViewTests(Base):
         self.login("alice")
         self.assertContains(self.client.get("/farms/F1/"), "about 2.50 ha (estimate)")
 
-    def test_size_can_be_given_when_creating_a_farm(self):
-        self.login("alice")
+    def test_size_can_be_given_when_registering_a_farm(self):
+        self.login("boss")
         self.client.post("/farms/create/", {
-            "farm_id": "NEW1", "name": "New Farm", "owner_name": "Alice", "size_ha": "3.2"})
+            "farm_id": "NEW1", "name": "New Farm", "owner_name": "Alice", "size_ha": "3.2",
+            "gps": "6.9, 122.0", "farmer": "alice"})
         farm = Farm.objects.filter(farm_id="NEW1").first()
         self.assertIsNotNone(farm)
         self.assertEqual(farm.size_ha, Decimal("3.20"))
 
-    def test_a_bad_size_when_creating_does_not_create_the_farm(self):
-        self.login("alice")
+    def test_a_bad_size_when_registering_does_not_create_the_farm(self):
+        self.login("boss")
         self.client.post("/farms/create/", {
-            "farm_id": "NEW2", "name": "New Farm", "owner_name": "Alice", "size_ha": "-1"})
+            "farm_id": "NEW2", "name": "New Farm", "owner_name": "Alice", "size_ha": "-1",
+            "gps": "6.9, 122.0", "farmer": "alice"})
         self.assertFalse(Farm.objects.filter(farm_id="NEW2").exists())
 
 

@@ -46,10 +46,19 @@ class FarmListSearchTests(TestCase):
         self.assertIn("No farms match", html)
         self.assertNotIn("No farms registered yet", html)
 
-    def test_empty_account_still_says_no_farms_registered(self):
+    def test_empty_farmer_is_told_to_ask_an_administrator(self):
         Farm.objects.all().delete()
         html = self.client.get(reverse("farm_list")).content.decode()
+        self.assertIn("No farm is registered under your account yet", html)
+        self.assertIn("alice", html)            # the username to give the administrator
+        self.assertNotIn("Register Farm", html)
+
+    def test_empty_list_for_an_administrator_offers_to_register_a_farm(self):
+        Farm.objects.all().delete()
+        self.client.force_login(User.objects.create_user("boss", password=PW, is_staff=True))
+        html = self.client.get(reverse("farm_list")).content.decode()
         self.assertIn("No farms registered yet", html)
+        self.assertIn("Register Farm", html)
 
     def test_search_box_has_a_label(self):
         html = self.client.get(reverse("farm_list")).content.decode()
@@ -117,11 +126,10 @@ class AccountLabelTests(TestCase):
     def test_staff_account_is_labelled_administrator(self):
         html = self._menu_text(User.objects.create_user("boss", password=PW, is_staff=True))
         self.assertIn("Administrator", html)
-        self.assertNotIn("Farm owner", html)
 
-    def test_regular_account_is_labelled_farm_owner(self):
+    def test_regular_account_is_labelled_farmer(self):
         html = self._menu_text(User.objects.create_user("farmer", password=PW))
-        self.assertIn("Farm owner", html)
+        self.assertIn("Farmer", html)
         self.assertNotIn("Administrator", html)
 
     def test_no_hardcoded_office_in_the_account_menu(self):

@@ -41,6 +41,8 @@ urlpatterns = [
     path('select-farm/', views.select_farm, name='select_farm'),
     path('settings/', views.settings_view, name='settings'),
     path('admin-dashboard/', views.admin_dashboard, name='admin_dashboard'),
+    path('manage/users/', views.users_roles, name='users_roles'),
+    path('manage/users/<int:user_id>/role/', views.user_set_role, name='user_set_role'),
 
     # Authentication
     path('login/', never_cache(views.ThrottledLoginView.as_view(template_name='login.html')), name='login'),

@@ -69,7 +69,7 @@
   <div class="card-body-rg">
     {% with top=farm_ranking.0 %}
     <p class="mb-3">
-      <a href="{% url 'farm_detail' top.farm_id %}" class="fw-bold">{{ top.label }}</a>
+      <a href="{% url 'farm_detail' top.farm_id %}{% if is_admin %}?pk={{ top.pk }}{% endif %}" class="fw-bold">{{ top.label }}</a>
       has the most: <b>{{ top.diseased }}</b> diseased tree{{ top.diseased|pluralize }}
       ({{ top.diseased_pct }}% of {{ top.total }}){% if top.top_disease %}, mostly
       <span class="stat-dot" style="--c:{{ top.top_disease_color }};" aria-hidden="true"></span>{{ top.top_disease }}{% endif %}.
@@ -78,7 +78,7 @@
     {% endwith %}
     {% for a in farm_ranking %}
     <div class="affected-row">
-      <div class="affected-label" title="{{ a.label }}"><a href="{% url 'farm_detail' a.farm_id %}" class="link-plain">{{ a.label }}</a></div>
+      <div class="affected-label" title="{{ a.label }}"><a href="{% url 'farm_detail' a.farm_id %}{% if is_admin %}?pk={{ a.pk }}{% endif %}" class="link-plain">{{ a.label }}</a></div>
       <div class="affected-bar-track" role="img" aria-label="{{ a.diseased }} diseased trees of {{ a.total }}">
         <div class="affected-bar-fill" style="width:{{ a.bar_pct }}%;"></div>
       </div>

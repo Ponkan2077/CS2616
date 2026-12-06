@@ -17,8 +17,9 @@
     <div>
       <span class="badge-farm">{{ farm.farm_id }}</span>
       <h5 class="mt-2 mb-1 fw-bold">{{ farm.name }}</h5>
-      <div class="text-muted text-sm-rg"><i class="bi bi-person-fill"></i> Owner: {{ farm.owner_name }}</div>
+      <div class="text-muted text-sm-rg"><i class="bi bi-person-fill"></i> Farmer: {{ farm.owner_name }}</div>
       {% if farm.full_address != "—" %}<div class="text-muted text-sm-rg"><i class="bi bi-pin-map-fill"></i> {{ farm.full_address }}</div>{% endif %}
+      <div class="text-muted text-sm-rg"><i class="bi bi-geo-alt"></i> Registered location: {% if farm.gps_registered %}{{ farm.center_lat|floatformat:6 }}, {{ farm.center_lng|floatformat:6 }}{% else %}not registered{% endif %}</div>
       <div class="text-muted text-sm-rg"><i class="bi bi-aspect-ratio"></i> Size: {% if farm.size_ha %}about {{ farm.size_ha|floatformat:"-2" }} ha (estimate){% else %}not set{% endif %}</div>
     </div>
     <a href="{% url 'farm_list' %}" class="btn btn-sm btn-outline-secondary">
@@ -37,17 +38,17 @@
     <ul class="list-unstyled mb-3">
       <li class="d-flex flex-wrap align-items-center gap-2 py-1">
         <span class="fw-semibold">{{ farm.owner.username }}</span>
-        <span class="text-muted text-sm-rg">Owner</span>
+        <span class="text-muted text-sm-rg">Main farmer</span>
       </li>
       {% for m in members %}
       <li class="d-flex flex-wrap align-items-center gap-2 py-1">
         <span class="fw-semibold">{{ m.user.username }}</span>
         <span class="text-muted text-sm-rg">Farmer · added {{ m.added_at|date:"M j, Y" }}</span>
-        {% if is_owner or m.user_id == request.user.id %}
-        <form method="POST" action="{% url 'farm_member_remove' farm.farm_id m.pk %}" class="ms-auto">
+        {% if can_manage or m.user_id == request.user.id %}
+        <form method="POST" action="{% url 'farm_member_remove' farm.farm_id m.pk %}{{ qs }}" class="ms-auto">
           {% csrf_token %}
-          <button type="submit" class="btn btn-sm btn-outline-secondary" aria-label="{% if m.user_id == request.user.id %}Leave {{ farm.name }}{% else %}Remove {{ m.user.username }} from {{ farm.name }}{% endif %}">
-            {% if m.user_id == request.user.id and not is_owner %}Leave farm{% else %}Remove{% endif %}
+          <button type="submit" class="btn btn-sm btn-outline-secondary" aria-label="{% if m.user_id == request.user.id and not can_manage %}Leave {{ farm.name }}{% else %}Remove {{ m.user.username }} from {{ farm.name }}{% endif %}">
+            {% if m.user_id == request.user.id and not can_manage %}Leave farm{% else %}Remove{% endif %}
           </button>
         </form>
         {% endif %}
@@ -55,8 +56,8 @@
       {% endfor %}
     </ul>
 
-    {% if is_owner %}
-    <form method="POST" action="{% url 'farm_member_add' farm.farm_id %}" class="d-flex flex-wrap gap-2 align-items-end mb-3">
+    {% if can_manage %}
+    <form method="POST" action="{% url 'farm_member_add' farm.farm_id %}{{ qs }}" class="d-flex flex-wrap gap-2 align-items-end mb-3">
       {% csrf_token %}
       <div class="auth-field mb-0">
         <label for="member-username">Add a farmer by username</label>
@@ -64,9 +65,35 @@
       </div>
       <button type="submit" class="btn btn-sm btn-primary"><i class="bi bi-person-plus" aria-hidden="true"></i> Add farmer</button>
     </form>
-    <div id="member-help" class="text-muted text-sm-rg mb-3">The farmer needs a RubberGuard account first. Everyone listed here can scan trees, upload photos, log interventions and see this farm's map and reports. Only the owner can change the farm size or this list.</div>
+    <div id="member-help" class="text-muted text-sm-rg mb-3">The farmer needs a RubberGuard account first. Everyone listed here can scan trees, upload photos, log interventions and see this farm's map and reports. Only administrators can change this list or the farm's location.</div>
 
-    <form method="POST" action="{% url 'farm_update' farm.farm_id %}" class="d-flex flex-wrap gap-2 align-items-end">
+    <form method="POST" action="{% url 'farm_update' farm.farm_id %}{{ qs }}" class="row g-2 align-items-end">
+      {% csrf_token %}
+      <div class="col-12 col-md-4">
+        <div class="auth-field mb-0">
+          <label for="farm-name">Farm name</label>
+          <input type="text" name="name" id="farm-name" class="form-control-rg" maxlength="100" value="{{ farm.name }}" required>
+        </div>
+      </div>
+      <div class="col-12 col-md-4">
+        <div class="auth-field mb-0">
+          <label for="farm-gps">Registered GPS location</label>
+          <input type="text" name="gps" id="farm-gps" class="form-control-rg" maxlength="60" autocomplete="off" spellcheck="false" value="{% if farm.gps_registered %}{{ farm.center_lat|floatformat:6 }}, {{ farm.center_lng|floatformat:6 }}{% endif %}" placeholder="e.g. 6.9214, 122.0790" aria-describedby="gps-edit-help">
+        </div>
+      </div>
+      <div class="col-8 col-md-2">
+        <div class="auth-field mb-0">
+          <label for="farm-size">Size (ha)</label>
+          <input type="text" name="size_ha" id="farm-size" class="form-control-rg" inputmode="decimal" maxlength="12" value="{% if farm.size_ha %}{{ farm.size_ha|floatformat:"-2" }}{% endif %}" placeholder="e.g. 2.5">
+        </div>
+      </div>
+      <div class="col-4 col-md-2">
+        <button type="submit" class="btn btn-sm btn-outline-primary w-100"><i class="bi bi-check-lg" aria-hidden="true"></i> Save</button>
+      </div>
+      <div id="gps-edit-help" class="col-12 text-muted text-sm-rg">Latitude, then longitude. New photos must be taken near this location to be added to the farm.</div>
+    </form>
+    {% elif can_edit_size %}
+    <form method="POST" action="{% url 'farm_update' farm.farm_id %}{{ qs }}" class="d-flex flex-wrap gap-2 align-items-end">
       {% csrf_token %}
       <div class="auth-field mb-0">
         <label for="farm-size">Estimated farm size (hectares)</label>
@@ -74,6 +101,7 @@
       </div>
       <button type="submit" class="btn btn-sm btn-outline-primary"><i class="bi bi-check-lg" aria-hidden="true"></i> Save size</button>
     </form>
+    <div class="text-muted text-sm-rg mt-2">To change the farm's location or the farmers on it, ask your administrator.</div>
     {% endif %}
   </div>
 </div>

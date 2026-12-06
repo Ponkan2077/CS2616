@@ -145,7 +145,7 @@
           <div class="affected-count">{{ a.diseased }}</div>
         </div>
         {% empty %}
-        <div class="text-center text-muted py-3">You haven't added a farm yet. <a href="{% url 'farm_list' %}">Add your first farm</a>.</div>
+        <div class="text-center text-muted py-3">{% if is_admin %}No farms are registered yet. <a href="{% url 'farm_create' %}">Register a farm</a>.{% else %}No farm is registered under your account yet. Ask your administrator to register it with your username ({{ request.user.username }}).{% endif %}</div>
         {% endfor %}
       </div>
     </div>
@@ -199,7 +199,7 @@
         {% for s in farm_summaries %}
         <tr>
           <td>
-            <a href="{% url 'farm_detail' s.farm.farm_id %}" class="cell-id">{{ s.farm.farm_id }}</a>
+            <a href="{% url 'farm_detail' s.farm.farm_id %}{% if is_admin %}?pk={{ s.farm.pk }}{% endif %}" class="cell-id">{{ s.farm.farm_id }}</a>
             <div class="text-muted text-sm-rg">{{ s.farm.name }}</div>
           </td>
           <td class="text-muted">{{ s.farm.owner_name }}</td>

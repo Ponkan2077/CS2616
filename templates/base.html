@@ -156,8 +156,13 @@
       </a>
     </div>
 
-    {% if request.user.is_staff %}
-    <div class="nav-section-label">System</div>
+    {% if is_admin %}
+    <div class="nav-section-label">Administration</div>
+    <div class="nav-item">
+      <a href="{% url 'users_roles' %}" class="nav-link {% if page == 'users_roles' %}active{% endif %}"{% if page == 'users_roles' %} aria-current="page"{% endif %} title="Users &amp; Roles">
+        <i class="bi bi-people-fill"></i> <span>Users &amp; Roles</span>
+      </a>
+    </div>
     <div class="nav-item">
       <a href="{% url 'admin_dashboard' %}" class="nav-link {% if page == 'admin_dashboard' %}active{% endif %}"{% if page == 'admin_dashboard' %} aria-current="page"{% endif %} title="Admin Dashboard">
         <i class="bi bi-sliders"></i> <span>Admin Dashboard</span>
@@ -227,7 +232,7 @@
         <button type="button" class="avatar" data-bs-toggle="dropdown" aria-expanded="false" aria-label="Account menu for {{ user.username }}">{{ user.username|slice:":2"|upper }}</button>
         <ul class="dropdown-menu dropdown-menu-end">
           <li><span class="dropdown-item-text fw-bold small">{{ user.username }}</span></li>
-          <li><span class="dropdown-item-text text-muted small">{% if user.is_staff %}Administrator{% else %}Farm owner{% endif %}</span></li>
+          <li><span class="dropdown-item-text text-muted small">{{ role_label }}</span></li>
           <li><hr class="dropdown-divider"></li>
           <li><a class="dropdown-item small" href="{% url 'settings' %}"><i class="bi bi-gear me-2"></i>Settings</a></li>
           <li>

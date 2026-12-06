@@ -1,0 +1,92 @@
+{% extends "base.html" %}
+{% block title %}Users &amp; Roles{% endblock %}
+{% block page_title %}Users &amp; Roles{% endblock %}
+
+{% block content %}
+{% if messages %}
+  {% for message in messages %}
+  <div class="alert {% if message.tags == 'error' %}alert-danger{% else %}alert-success{% endif %} py-2" role="status">{{ message }}</div>
+  {% endfor %}
+{% endif %}
+
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+  <div class="text-muted small">{{ accounts.paginator.count }} account(s)</div>
+  <a href="{% url 'farm_create' %}" class="btn btn-primary btn-sm"><i class="bi bi-plus-lg" aria-hidden="true"></i> Register Farm</a>
+</div>
+
+<div class="card-rg mb-3">
+  <div class="card-body-rg">
+    <p class="text-muted text-sm-rg mb-0">
+      <strong>Farmers</strong> sign up themselves, can't create farms, and work only with the farms an administrator registers for them.
+      <strong>Administrators</strong> register farms from the GPS coordinates farmers give them, assign farmers to farms, and can open every farm.
+      {% if can_change_roles %}As a superuser you can promote a farmer to administrator or make an administrator a farmer again.{% else %}Only a superuser can change a role.{% endif %}
+    </p>
+  </div>
+</div>
+
+<div class="card-rg mb-0" style="border-bottom-left-radius:0;border-bottom-right-radius:0;">
+  <form method="GET" class="card-body-rg d-flex flex-wrap gap-2 align-items-center">
+    <div class="search-wrap">
+      <i class="bi bi-search"></i>
+      <input type="text" name="q" value="{{ search_q }}" class="form-control-rg" placeholder="Search username, name or email…" aria-label="Search accounts">
+    </div>
+    <button type="submit" class="btn btn-sm btn-outline-secondary"><i class="bi bi-search"></i> Search</button>
+    {% if search_q %}<a href="{% url 'users_roles' %}" class="btn btn-sm btn-outline-secondary">Clear</a>{% endif %}
+  </form>
+</div>
+
+<div class="card-rg mb-3" style="border-top-left-radius:0;border-top-right-radius:0;">
+  <div class="table-responsive-rg">
+    <table class="table-rg" style="min-width:560px;">
+      <thead>
+        <tr>
+          <th>USERNAME</th>
+          <th>ROLE</th>
+          <th>FARMS</th>
+          <th>JOINED</th>
+          {% if can_change_roles %}<th aria-label="Change role"></th>{% endif %}
+        </tr>
+      </thead>
+      <tbody>
+        {% for u in accounts %}
+        <tr>
+          <td class="fw-semibold">{{ u.username }}{% if u.get_full_name %} <span class="text-muted fw-normal">· {{ u.get_full_name }}</span>{% endif %}{% if not u.is_active %} <span class="badge bg-secondary">inactive</span>{% endif %}</td>
+          <td>{{ u.role_name }}{% if u.is_superuser %} <span class="text-muted text-sm-rg">(superuser)</span>{% endif %}</td>
+          <td class="text-muted">{% if u.is_admin_role %}all{% else %}{{ u.farm_count }}{% endif %}</td>
+          <td class="text-muted">{{ u.date_joined|date:"M j, Y" }}</td>
+          {% if can_change_roles %}
+          <td>
+            {% if u.pk != request.user.pk and not u.is_superuser %}
+            <form method="POST" action="{% url 'user_set_role' u.pk %}">
+              {% csrf_token %}
+              {% if u.is_admin_role %}
+              <input type="hidden" name="role" value="farmer">
+              <button type="submit" class="btn btn-sm btn-outline-secondary" aria-label="Make {{ u.username }} a farmer">Make farmer</button>
+              {% else %}
+              <input type="hidden" name="role" value="admin">
+              <button type="submit" class="btn btn-sm btn-outline-primary" aria-label="Make {{ u.username }} an administrator">Make administrator</button>
+              {% endif %}
+            </form>
+            {% endif %}
+          </td>
+          {% endif %}
+        </tr>
+        {% empty %}
+        <tr><td colspan="{% if can_change_roles %}5{% else %}4{% endif %}" class="text-center text-muted py-4">
+          {% if search_q %}No accounts match "{{ search_q }}".{% else %}No accounts yet.{% endif %}
+        </td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if accounts.paginator.num_pages > 1 %}
+  <div class="pagination-rg border-top" role="navigation" aria-label="Pagination">
+    {% with q_enc=search_q|urlencode %}{% with base_qs="q="|add:q_enc %}
+    {% if accounts.has_previous %}<a href="?{{ base_qs }}&page={{ accounts.previous_page_number }}" aria-label="Previous page"><i class="bi bi-chevron-left" aria-hidden="true"></i></a>{% else %}<span class="disabled" aria-hidden="true"><i class="bi bi-chevron-left"></i></span>{% endif %}
+    <span class="active" aria-current="page">{{ accounts.number }} / {{ accounts.paginator.num_pages }}</span>
+    {% if accounts.has_next %}<a href="?{{ base_qs }}&page={{ accounts.next_page_number }}" aria-label="Next page"><i class="bi bi-chevron-right" aria-hidden="true"></i></a>{% else %}<span class="disabled" aria-hidden="true"><i class="bi bi-chevron-right"></i></span>{% endif %}
+    {% endwith %}{% endwith %}
+  </div>
+  {% endif %}
+</div>
+{% endblock %}

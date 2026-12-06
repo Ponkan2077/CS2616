@@ -9,7 +9,7 @@
 {% if no_farms %}
 <div class="card-rg card-body-rg text-center text-muted">
   <i class="bi bi-geo-alt fs-2 mb-2 d-block"></i>
-  You haven't added a farm yet. <a href="{% url 'farm_list' %}">Add your first farm</a> to see it on the map.
+  {% if is_admin %}No farms are registered yet. <a href="{% url 'farm_create' %}">Register a farm</a> to see it on the map.{% else %}No farm is registered under your account yet. Give your administrator your username ({{ request.user.username }}) and your farm's GPS coordinates; once they register it, it appears here.{% endif %}
 </div>
 {% else %}
 

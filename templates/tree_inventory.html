@@ -117,7 +117,7 @@
         <tr{% if not t.is_healthy %} class="row-diseased" style="--c:{{ t.color }};"{% endif %}>
           <td><a href="{% url 'tree_details' t.tree_id %}" class="cell-id">{{ t.tree_id }}</a></td>
           <td>
-            <a href="{% url 'farm_detail' t.farm.farm_id %}" class="text-decoration-none">
+            <a href="{% url 'farm_detail' t.farm.farm_id %}{% if is_admin %}?pk={{ t.farm.pk }}{% endif %}" class="text-decoration-none">
               <span class="badge-farm">{{ t.farm.farm_id }}</span>
             </a>
           </td>

@@ -12,10 +12,12 @@
 {% endif %}
 
 <div class="d-flex justify-content-between align-items-center mb-3">
-  <div class="text-muted small">{{ farms.paginator.count }} farm(s) registered</div>
-  <button type="button" class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#addFarmModal">
-    <i class="bi bi-plus-lg"></i> Add Farm
-  </button>
+  <div class="text-muted small">{{ farms.paginator.count }} farm(s) {% if is_admin %}registered{% else %}assigned to you{% endif %}</div>
+  {% if is_admin %}
+  <a href="{% url 'farm_create' %}" class="btn btn-primary btn-sm">
+    <i class="bi bi-plus-lg"></i> Register Farm
+  </a>
+  {% endif %}
 </div>
 
 <!-- Toolbar: real GET filter, applied server-side so pagination stays correct -->
@@ -40,7 +42,7 @@
         <tr>
           <th>FARM ID</th>
           <th>NAME</th>
-          <th>OWNER</th>
+          <th>FARMER</th>
           <th>SIZE</th>
           <th>MAP</th>
           <th>TREES</th>
@@ -50,7 +52,7 @@
       <tbody>
         {% for farm in farms %}
         <tr>
-          <td><a href="{% url 'farm_detail' farm.farm_id %}" class="cell-id">{{ farm.farm_id }}</a></td>
+          <td><a href="{% url 'farm_detail' farm.farm_id %}{{ farm.qs }}" class="cell-id">{{ farm.farm_id }}</a></td>
           <td class="fw-semibold">{{ farm.name }}</td>
           <td class="text-muted">{{ farm.owner_name }}</td>
           <td class="text-muted">{% if farm.size_ha %}{{ farm.size_ha|floatformat:"-2" }} ha{% else %}—{% endif %}</td>
@@ -61,7 +63,7 @@
           </td>
           <td class="fw-bold text-center">{{ farm.tree_count }}</td>
           <td>
-            <a href="{% url 'farm_detail' farm.farm_id %}" class="btn btn-sm btn-outline-primary" aria-label="View farm {{ farm.farm_id }}">
+            <a href="{% url 'farm_detail' farm.farm_id %}{{ farm.qs }}" class="btn btn-sm btn-outline-primary" aria-label="View farm {{ farm.farm_id }}">
               <i class="bi bi-eye" aria-hidden="true"></i> View
             </a>
           </td>
@@ -71,7 +73,7 @@
           {% if search_q %}
           No farms match "{{ search_q }}". <a href="{% url 'farm_list' %}">Clear the search</a> to see all of them.
           {% else %}
-          No farms registered yet. Click "Add Farm" to get started.
+          No farms registered yet.
           {% endif %}
         </td></tr>
         {% endfor %}
@@ -146,13 +148,15 @@
               <div class="stat-label">CENTER</div>
               {% if farm.tree_count %}
               <div class="text-muted text-sm-rg">{{ farm.avg_lat|floatformat:3 }}, {{ farm.avg_lng|floatformat:3 }}</div>
+              {% elif farm.gps_registered %}
+              <div class="text-muted text-sm-rg">{{ farm.center_lat|floatformat:4 }}, {{ farm.center_lng|floatformat:4 }}</div>
               {% else %}
               <div class="text-muted text-sm-rg">Pending first scan</div>
               {% endif %}
             </div>
           </div>
         </div>
-        <a href="{% url 'farm_detail' farm.farm_id %}" class="btn btn-outline-primary btn-sm w-100">
+        <a href="{% url 'farm_detail' farm.farm_id %}{{ farm.qs }}" class="btn btn-outline-primary btn-sm w-100">
           <i class="bi bi-arrow-right-circle"></i> View Details
         </a>
       </div>
@@ -162,52 +166,10 @@
   <div class="col-12">
     <div class="card-rg card-body-rg text-center text-muted">
       <i class="bi bi-geo-alt fs-2 mb-2 d-block" aria-hidden="true"></i>
-      You haven't added a farm yet. Use "Add Farm" to create your first one.
+      {% if is_admin %}No farms are registered yet. Use "Register Farm" to add the first one.{% else %}No farm is registered under your account yet. Give your administrator your username ({{ request.user.username }}) and your farm's GPS coordinates. Once they register it, you can start uploading photos.{% endif %}
     </div>
   </div>
   {% endfor %}
 </div>
 
-<!-- Add Farm modal -->
-<div class="modal fade" id="addFarmModal" tabindex="-1" aria-hidden="true">
-  <div class="modal-dialog modal-dialog-centered">
-    <div class="modal-content">
-      <form method="POST" action="{% url 'farm_create' %}">
-        {% csrf_token %}
-        <div class="modal-header">
-          <h6 class="modal-title fw-bold"><i class="bi bi-plus-circle-fill me-1"></i> Add New Farm</h6>
-          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
-        </div>
-        <div class="modal-body">
-          <div class="auth-field">
-            <label for="name">Farm Name</label>
-            <input type="text" name="name" id="name" class="form-control-rg" placeholder="e.g. Dela Cruz Rubber Estate" maxlength="100" required>
-          </div>
-          <div class="auth-field">
-            <label for="farm_id">Farm ID</label>
-            <input type="text" name="farm_id" id="farm_id" class="form-control-rg" value="{{ suggested_farm_id }}" maxlength="20" aria-describedby="farm-id-help">
-            <div id="farm-id-help" class="text-muted mt-1 text-sm-rg">We suggested the next free ID. It labels this farm's trees. Change it if you like: letters, numbers, spaces, dashes, dots or underscores, up to 20 characters.</div>
-          </div>
-          <div class="auth-field">
-            <label for="owner_name">Owner Name <span class="text-muted">(optional)</span></label>
-            <input type="text" name="owner_name" id="owner_name" class="form-control-rg" placeholder="e.g. Juan Dela Cruz" maxlength="100" aria-describedby="owner-help">
-            <div id="owner-help" class="text-muted mt-1 text-sm-rg">Leave blank to use your account name.</div>
-          </div>
-          <div class="auth-field">
-            <label for="size_ha">Estimated farm size in hectares <span class="text-muted">(optional)</span></label>
-            <input type="text" name="size_ha" id="size_ha" class="form-control-rg" inputmode="decimal" placeholder="e.g. 2.5" maxlength="12" aria-describedby="size-help">
-            <div id="size-help" class="text-muted mt-1 text-sm-rg">A rough guess is fine. It helps the app tell which photos were taken on this farm. You can change it later.</div>
-          </div>
-          <div class="text-muted text-sm-rg">
-            <i class="bi bi-info-circle"></i> No address needed. The farm's map shows once {{ map_min_points }} GPS locations have been captured from scans or bulk-uploaded photos, and its center and border come from those locations.
-          </div>
-        </div>
-        <div class="modal-footer">
-          <button type="button" class="btn btn-sm btn-outline-secondary" data-bs-dismiss="modal">Cancel</button>
-          <button type="submit" class="btn btn-sm btn-primary"><i class="bi bi-check-lg"></i> Create Farm</button>
-        </div>
-      </form>
-    </div>
-  </div>
-</div>
 {% endblock %}
